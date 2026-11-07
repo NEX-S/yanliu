@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location("ime_lab", ROOT / "scripts/ime_lab.py")
 lab = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lab)
-SECRETS = {"OPENAI_API_KEY": "fixture-openai-key", "ANTHROPIC_AUTH_TOKEN": "fixture-anthropic-token"}
+SECRETS = {"DEEPSEEK_API_KEY": "fixture-deepseek-key", "OPENAI_API_KEY": "fixture-openai-key", "ANTHROPIC_AUTH_TOKEN": "fixture-anthropic-token"}
 PINYIN_PHRASES = (lab.ROOT / lab.PINYIN_PHRASES).read_bytes()
 
 
@@ -40,6 +40,11 @@ def snapshot_pinyin_phrases(root):
 
 
 class ImeLabTests(unittest.TestCase):
+    def setUp(self):
+        key = patch.dict(os.environ, {"DEEPSEEK_API_KEY": SECRETS["DEEPSEEK_API_KEY"]})
+        key.start()
+        self.addCleanup(key.stop)
+
     @classmethod
     def setUpClass(cls):
         lab.pinyin_phrases.load_pinyin_phrases(lab.ROOT / lab.PINYIN_PHRASES)
@@ -256,7 +261,8 @@ class ImeLabTests(unittest.TestCase):
                     self.assertEqual(json.loads((output / f"round-{record['round']:03d}.json").read_text()), record)
                 for request in requests:
                     self.assertEqual(request.full_url, "https://gateway.example/openai/chat/completions")
-                    self.assertIsNone(request.get_header("Authorization"))
+                    self.assertEqual(request.get_header("Authorization"),
+                                     "Bearer " + SECRETS["DEEPSEEK_API_KEY"])
                     payload = json.loads(request.data)
                     self.assertEqual(payload["model"], "deepseek-flash")
                     self.assertEqual(payload["thinking"], {"type": "disabled"})

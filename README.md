@@ -208,7 +208,7 @@ flowchart LR
 
 ## 开发
 
-构建、测试、候选评估和训练命令见[开发文档](docs/DEVELOPMENT.md)。也可以通过 llmux 调用 deepseek-flash 生成公开合成案例，输入法本身不调用远端模型。
+构建、测试、候选评估和训练命令见[开发文档](docs/DEVELOPMENT.md)。生成合成训练数据需配置 `DEEPSEEK_API_KEY`，通过 DeepSeek API 调用 `deepseek-flash`；安装依赖、生成命令和数据限制见[生成公开合成案例](docs/DEVELOPMENT.md#生成公开合成案例)。输入法运行时离线，不调用远端模型。
 
 候选问题请在 [Issues](https://github.com/NEX-S/yanliu/issues) 中附上可公开的拼音、前文、期望结果和实际排名，或提交一条 `evaluate` 能读取的 JSONL。请勿附带私人文本、选词记录或密钥。代码约定见 [AGENTS.md](AGENTS.md)。
 

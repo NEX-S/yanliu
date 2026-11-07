@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate synthetic Chinese cases with deepseek-flash through llmux and check them with yanliu evaluate.
+"""Generate synthetic Chinese cases with the DeepSeek API (deepseek-flash) and check them with yanliu evaluate.
 
 Each round asks the teacher for context/gold/bucket cases, derives target pinyin from known phrases
 or context using pinned pypinyin and the public supplement, and rejects cases outside the fixed rules.
@@ -55,7 +55,8 @@ def request_teacher(endpoint, payload, timeout, output, name, deadline=None):
     body = json.dumps(payload, ensure_ascii=False).encode()
     (output / f"{name}-request.json").write_bytes(body)
     request = urllib.request.Request(endpoint + "/chat/completions", data=body,
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": "Bearer " + os.environ["DEEPSEEK_API_KEY"]})
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -472,8 +473,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True, help="new evidence directory; existing destinations are rejected")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/yanliu")
     parser.add_argument("--model", type=Path, default=ROOT / "data/models/sentence-model.safetensors")
-    parser.add_argument("--endpoint", default=os.environ.get("OPENAI_BASE_URL"),
-                        help="OpenAI-compatible API base including any path prefix; defaults to OPENAI_BASE_URL")
+    parser.add_argument("--endpoint", default=os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com"),
+                        help="OpenAI-compatible API base including any path prefix; defaults to OPENAI_BASE_URL or https://api.deepseek.com")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cases-per-round", type=int, default=4)
@@ -492,8 +493,6 @@ def main():
     parser.add_argument("--dictionary-dir", type=Path, default=ROOT / "data/dictionaries",
                         help="continuous mode: explicit public dictionary directory, bound by hashes")
     args = parser.parse_args()
-    if not args.endpoint:
-        parser.error("--endpoint or OPENAI_BASE_URL is required")
     if args.rounds < 1 or not 1 <= args.cases_per_round <= 32:
         parser.error("--rounds must be positive and --cases-per-round between 1 and 32")
     if args.pairs is not None and args.cases_per_round % 4:

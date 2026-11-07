@@ -90,23 +90,23 @@ target/release/yanliu --model data/models/sentence-model.safetensors evaluate --
 
 ## 生成公开合成案例
 
-`scripts/ime_lab.py` 通过 llmux 的 OpenAI 兼容接口请求固定模型 deepseek-flash 生成公开合成中文案例（前文、目标、领域），用固定版本 pypinyin 和[小型公开词组读音补充](../data/training/pinyin-phrases.README.md)注音，按规则校验后交给 `evaluate`。完整多字目标若已收录在词组表中，优先使用目标自身的默认读音，避免“逐步／调试”被切成“步调”；其余目标先将前文与目标连起来，用固定 `jieba==0.42.1` 精确模式（`HMM=True`）分词后注音，再只截取目标的音节，保留“银／行”等跨边界读音。补充数据修复了“重构、弹窗、去重、重命名、乐声、差旅、代码行、认真地、轻轻地、系安全带”十条已核实的缺失读音。默认词组读音不保证适合所有多音词语境，自动注音仍须复核，不能按候选是否命中修改读音或筛掉案例。请求只发送抽象提示、明确提供的公开词对或已生成的目标列表，不发送密钥、私有语料、应用上下文或个人学习；输入法运行时不接入远端模型。
+`scripts/ime_lab.py` 直接通过 [DeepSeek API](https://api-docs.deepseek.com/zh-cn/api_samples/chat_curl/) 请求固定模型 `deepseek-flash` 生成公开合成中文案例（前文、目标、领域），用固定版本 pypinyin 和[小型公开词组读音补充](../data/training/pinyin-phrases.README.md)注音，按规则校验后交给 `evaluate`。完整多字目标若已收录在词组表中，优先使用目标自身的默认读音，避免“逐步／调试”被切成“步调”；其余目标先将前文与目标连起来，用固定 `jieba==0.42.1` 精确模式（`HMM=True`）分词后注音，再只截取目标的音节，保留“银／行”等跨边界读音。补充数据修复了“重构、弹窗、去重、重命名、乐声、差旅、代码行、认真地、轻轻地、系安全带”十条已核实的缺失读音。默认词组读音不保证适合所有多音词语境，自动注音仍须复核，不能按候选是否命中修改读音或筛掉案例。请求只发送抽象提示、明确提供的公开词对或已生成的目标列表，不在提示或输出文件中记录 API 密钥，不发送私有语料、应用上下文或个人学习；输入法运行时不接入远端模型。
 
 ```sh
 python3 -m venv .cache/yanliu-lab
 .cache/yanliu-lab/bin/python -m pip install -r scripts/ime-lab-requirements.txt
-OPENAI_BASE_URL="${ANTHROPIC_BASE_URL%/anthropic}/openai" \
-  .cache/yanliu-lab/bin/python scripts/ime_lab.py --output-dir results/deepseek-run-001 --rounds 3 --cases-per-round 4
+export DEEPSEEK_API_KEY="你的 DeepSeek API Key"
+.cache/yanliu-lab/bin/python scripts/ime_lab.py \
+  --output-dir results/deepseek-run-001 --rounds 3 --cases-per-round 4 --generate-only
 .cache/yanliu-lab/bin/python -m unittest discover -s tests -p test_ime_lab.py
 ```
 
-本机 llmux 的 API base 为 `<origin>/openai`（请求 `/openai/chat/completions`），也可用 `--endpoint` 指定。输出目录须不存在，其中保存每轮原始请求与响应。每轮校验完成即追加 `cases.jsonl` 并保存 `round-XXX.json` 中的接受项、拒绝原因与响应哈希；后续 HTTP 请求失败也会保留已完成的轮次。全部生成完成后才运行一次 CLI，保存 `check.json` 与含各轮记录和生成器、读音补充、binary、词库、模型哈希的 `summary.json`；中途失败不生成最终汇总。教师内容无效的轮次记录后继续：全部有效退出 0，部分轮次无效退出 2，没有有效案例退出 1；HTTP 与 CLI 错误直接失败。案例是自动注音的合成开发数据，可能有多音字错误；用于调参后不能再当作独立评估。
+在 [DeepSeek 开放平台](https://platform.deepseek.com/) 创建 API Key，通过环境变量配置，勿提交到仓库。默认 API base 为 `https://api.deepseek.com`，请求通过 Bearer 鉴权；可用 `OPENAI_BASE_URL` 或 `--endpoint` 指定 OpenAI 兼容接口。上例只生成数据，保存为输出目录下的 `cases.jsonl`；去掉 `--generate-only` 会在生成后运行 CLI 候选评估，需要先准备 binary、词库和模型。输出目录须不存在，其中保存每轮原始请求与响应。每轮校验完成即追加 `cases.jsonl` 并保存 `round-XXX.json` 中的接受项、拒绝原因与响应哈希；后续 HTTP 请求失败也会保留已完成的轮次。未指定 `--generate-only` 时，全部生成完成后才运行一次 CLI，保存 `check.json` 与含各轮记录和生成器、读音补充、binary、词库、模型哈希的 `summary.json`；中途失败不生成最终汇总。教师内容无效的轮次记录后继续：全部有效退出 0，部分轮次无效退出 2，没有有效案例退出 1；HTTP 与 CLI 错误直接失败。案例是自动注音的合成开发数据，可能有多音字错误；用于调参后不能再当作独立评估。
 
 持续评估按时长运行，每批生成后立即用真实 Session 评估，覆盖高频单字、常用同音词和计算机术语。例如连续运行 9 小时，每批 16 例，批次间隔 60 秒：
 
 ```sh
-OPENAI_BASE_URL="${ANTHROPIC_BASE_URL%/anthropic}/openai" \
-  .cache/yanliu-lab/bin/python scripts/ime_lab.py \
+.cache/yanliu-lab/bin/python scripts/ime_lab.py \
   --output-dir results/deepseek-continuous-001 --duration-hours 9 \
   --cases-per-round 16 --interval-seconds 60
 ```
