@@ -126,6 +126,14 @@ impl Decoder {
         let first_end = cache.beams.len();
         cache.beams.resize_with(input.key.len() + 1, Vec::new);
         let mut mixed = self.fill_beams(&input.key, &input.boundaries, first_end, &mut cache.beams);
+        // Four initials are four separate syllables even when the greedy parser
+        // reads "ch" as one initial or "a" as a whole syllable. A normal pinyin
+        // prefix keeps its usual menu; its four-initial matches remain browsable.
+        if input.key.len() == 4 && !self.dictionary.exact_prefix(&input.key).1 {
+            for entry in self.four_initials(&input.key).take(BEAM) {
+                offer(&mut mixed, &State::default(), &entry, false);
+            }
+        }
         if input.raw.len() == 1 && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.key.as_bytes()[0]) {
             let root = State::default();
             // A bare initial confirms one character, but never becomes a parent of longer input.
@@ -438,6 +446,70 @@ impl Decoder {
                 score: extended_score(0.0, &entry, false),
             });
         }
+    }
+
+    fn four_initials<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Entry<'a>> {
+        self.dictionary
+            .by_initials(key.as_bytes())
+            .filter(|entry| entry.text.chars().count() == 4)
+    }
+
+    /// Browsing appends direct dictionary matches without reordering the displayed menu.
+    pub(crate) fn browse(&self, raw: &str, candidates: &mut Vec<Candidate>) {
+        let Some(input) = scan_input(raw) else { return };
+        let mut append_word = |entry: Entry<'_>| {
+            if !candidates.iter().any(|c| {
+                c.text == entry.text
+                    && c.consumed == raw.len()
+                    && c.source != CandidateSource::Completion
+                    && !c.source.is_correction()
+            }) {
+                candidates.push(Candidate {
+                    text: entry.text.to_owned(),
+                    consumed: raw.len(),
+                    source: CandidateSource::ExactDictionary,
+                    score: extended_score(0.0, &entry, false),
+                });
+            }
+        };
+        for entry in self.dictionary.exact(&input.key).filter(|entry| {
+            entry.ends.len() == 4
+                && entry.text.chars().count() == 4
+                && allowed(entry, 0, input.key.len(), &input.boundaries)
+        }) {
+            append_word(entry);
+        }
+        if input.key.len() == 4 {
+            for entry in self.four_initials(&input.key) {
+                append_word(entry);
+            }
+        }
+        let end = input.boundaries.first().copied().unwrap_or(input.key.len());
+        let characters = self.dictionary.browsable(&input.key[..end]);
+        if characters.is_empty() {
+            return;
+        }
+        let consumed = input.raw_ends[end];
+        let mut seen: HashSet<char> = candidates
+            .iter()
+            .filter(|c| c.consumed == consumed && c.source != CandidateSource::Completion)
+            .filter_map(|c| {
+                let mut chars = c.text.chars();
+                let ch = chars.next()?;
+                chars.next().is_none().then_some(ch)
+            })
+            .collect();
+        candidates.extend(
+            characters
+                .iter()
+                .filter(|&&ch| seen.insert(ch))
+                .map(|ch| Candidate {
+                    text: ch.to_string(),
+                    consumed,
+                    source: CandidateSource::ExactDictionary,
+                    score: -2.0, // Zero lexical weight: the extended table supplies readings, not frequencies.
+                }),
+        );
     }
 }
 /// One validated view shared by ordinary recall, corrections and character browsing.
@@ -1448,6 +1520,37 @@ mod tests {
                 bits(&d.decode(raw)),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires downloaded full dictionary assets"]
+    fn extended_characters_only_expand_explicit_browsing() {
+        let d = Decoder::new(Dictionary::load_dir("data/dictionaries", None).unwrap());
+        for (raw, consumed) in [("da", 2), ("Da'ren", 3)] {
+            let hot = d.decode(raw);
+            assert!(!hot.iter().any(|c| c.text.contains('龘')));
+            let mut menu = hot.clone();
+            d.browse(raw, &mut menu);
+            assert_eq!(&menu[..hot.len()], hot);
+            for ch in ["大", "龘"] {
+                assert_eq!(
+                    menu.iter()
+                        .filter(|c| c.text == ch
+                            && c.consumed == consumed
+                            && c.source == CandidateSource::ExactDictionary)
+                        .count(),
+                    1
+                );
+            }
+            let len = menu.len();
+            d.browse(raw, &mut menu);
+            assert_eq!(menu.len(), len);
+        }
+        for raw in ["d", "daren"] {
+            let mut menu = d.decode(raw);
+            d.browse(raw, &mut menu);
+            assert!(!menu.iter().any(|c| c.text.contains('龘')));
         }
     }
 

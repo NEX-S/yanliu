@@ -204,6 +204,7 @@ impl std::fmt::Debug for Reranker {
 
 /// The per-layer keys and values for a prefix, so that scoring several candidates against the same
 /// committed text runs the prefix once instead of once per candidate.
+#[derive(Clone)]
 pub struct Prefix {
     length: usize,
     keys: Vec<Vec<f32>>,
@@ -822,6 +823,8 @@ pub struct Reranker {
     resume: Vec<(Vec<u32>, Arc<TailRun>)>,
     /// Search seeds live only until ranking or the next search, including neutral-score frames.
     ranked_len: usize,
+    // Only the first beam of the last completed search, under the same effective root.
+    openings: Vec<(String, Arc<Prefix>)>,
 }
 
 impl Reranker {
@@ -831,6 +834,7 @@ impl Reranker {
             cached: None,
             resume: Vec::new(),
             ranked_len: 0,
+            openings: Vec::new(),
         }
     }
 
@@ -858,23 +862,32 @@ impl Reranker {
         ))
     }
 
-    /// Reuse a known nonempty path from the previous ranking under the prepared root.
-    pub fn reuse_prefix(&self, text: &str) -> Option<Prefix> {
+    /// Reuse the previous opening beam or a nonempty path from ranking under this root.
+    pub fn reuse_prefix(&self, text: &str) -> Option<Arc<Prefix>> {
+        if let Some((_, prefix)) = self.openings.iter().find(|(opening, _)| opening == text) {
+            return Some(Arc::clone(prefix));
+        }
         let tokens = self.model.encode(text);
         let (_, run) = self.resume.iter().rev().find(|(previous, run)| {
             previous.starts_with(&tokens)
                 && tokens.len() <= run.hidden.len() / self.model.config.n_embd
         })?;
-        Some(
+        Some(Arc::new(
             run.resume(tokens.len(), self.model.config.n_embd, &self.model)
                 .0,
-        )
+        ))
     }
 
-    /// Retain the parents of the final search beam without running its last characters twice.
-    pub fn retain_search_prefixes(&mut self, prefixes: Vec<(String, Prefix)>) {
+    /// Finished parents feed ranking; opening states can survive a change of pinyin suffix.
+    pub fn retain_search_prefixes(
+        &mut self,
+        parents: Vec<(String, Arc<Prefix>)>,
+        openings: Vec<(String, Arc<Prefix>)>,
+    ) {
+        self.openings = openings;
         self.resume
-            .extend(prefixes.into_iter().map(|(text, prefix)| {
+            .extend(parents.into_iter().map(|(text, prefix)| {
+                let prefix = Arc::try_unwrap(prefix).unwrap_or_else(|shared| (*shared).clone());
                 let run = TailRun {
                     base: prefix.length - prefix.cumulative.len(),
                     keys: prefix.keys,
@@ -901,6 +914,7 @@ impl Reranker {
             // Every resume point hangs off the old prefix and means nothing against a new one.
             self.resume.clear();
             self.ranked_len = 0;
+            self.openings.clear();
         }
     }
 
@@ -1500,12 +1514,12 @@ mod tests {
         scorer.log_probabilities("昨天", &["今天去", "明天来"]);
         let ranked = scorer.resume.len();
         let seed = parent(&mut scorer, "昨天", 3);
-        scorer.retain_search_prefixes(vec![("我们".into(), seed)]);
+        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
         assert_eq!(scorer.resume.len(), ranked + 1);
         // A protected/neutral frame never scores. Starting another search must drop its seeds.
         let seed = parent(&mut scorer, "昨天", 3);
         assert_eq!(scorer.resume.len(), ranked);
-        scorer.retain_search_prefixes(vec![("我们".into(), seed)]);
+        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
         let actual = scorer.log_probabilities("昨天", &candidates);
         for (actual, expected) in actual.iter().zip(expected) {
             assert!((actual - expected).abs() <= 1e-5);
@@ -1522,7 +1536,7 @@ mod tests {
                 .unwrap()
                 .remove(0)
         };
-        scorer.retain_search_prefixes(vec![("我们一".into(), seed)]);
+        scorer.retain_search_prefixes(vec![("我们一".into(), seed.into())], vec![]);
         let candidates = ["我们一起", "我们一同"];
         let actual = scorer.log_probabilities("昨天", &candidates);
         let expected = reranker().log_probabilities("昨天", &candidates);
@@ -1533,7 +1547,7 @@ mod tests {
         // Reserving a different output length near the window edge changes the effective root.
         let context = "昨天".repeat(40);
         let seed = parent(&mut scorer, &context, 5);
-        scorer.retain_search_prefixes(vec![("我们".into(), seed)]);
+        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
         let actual = scorer.log_probabilities(&context, &candidates);
         let expected = reranker().log_probabilities(&context, &candidates);
         assert_eq!(actual, expected);
@@ -1576,7 +1590,19 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+        let opening = model.advance(&[(root, '你')]).unwrap().pop().unwrap();
+        let next = model.next_log_probability(&opening, '好');
+        scorer.retain_search_prefixes(vec![], vec![("你".into(), opening.into())]);
+        scorer.log_probabilities("昨天", &["我们", "我来"]);
+        let (prepared, _) = scorer.prefix("昨天", 8).unwrap();
+        assert_eq!(
+            prepared
+                .model()
+                .next_log_probability(&prepared.reuse_prefix("你").unwrap(), '好'),
+            next
+        );
         let (prepared, _) = scorer.prefix("前天", 8).unwrap();
+        assert!(prepared.reuse_prefix("你").is_none());
         assert!(prepared.reuse_prefix("我").is_none());
 
         let context = "昨天".repeat(40);
@@ -1607,7 +1633,7 @@ mod tests {
                 .unwrap()
                 .remove(0)
         };
-        scorer.retain_search_prefixes(vec![("我们".into(), parent)]);
+        scorer.retain_search_prefixes(vec![("我们".into(), parent.into())], vec![]);
         let candidates = ["我们去", "我们来"];
         let actual = scorer.log_probabilities("昨天", &candidates);
         let expected = reranker().log_probabilities("昨天", &candidates);

@@ -90,7 +90,7 @@ class LearningReplayTests(unittest.TestCase):
         (self.dictionary / '8105.dict.yaml').write_text(
             '...\n现\txian\t1000\n西安\txi an\t100\n你\tni\t100\n'
             '泥\tni\t90\n好\thao\t100\n年\tnian\t90\n')
-        for name in ('base.dict.yaml', 'ext.dict.yaml'):
+        for name in ('base.dict.yaml', 'ext.dict.yaml', '41448.dict.yaml'):
             (self.dictionary / name).write_text('...\n')
         self.model = Path(os.environ.get(
             'YANLIU_TEST_MODEL', Path(__file__).resolve().parents[1] /

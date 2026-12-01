@@ -75,7 +75,7 @@ target/release/yanliu --model data/models/sentence-model.safetensors \
 
 个人上下文偏好只应用于明确选过的原始拼音，同一拼音在新前文中仍可调整；大小写和单引号分别记忆。其他拼音继续使用基础模型，已有的个人词条召回、部分选词和次数偏好照常生效。
 
-报告保留每次查询前后的候选身份，以及语言、词库、个人参数与次数的评分贡献。旧 `select` 的 `selection` 字段保持原样；`selects` 对应的 `selections` 数组记录各步实际提交的文本、消费字节和剩余拼音，`after` 仍重新查询原整串。结束时 flush 并重新加载，比较完整候选与评分、快照字节；`reload_preserved_rankings` 和 `reload_preserved_snapshot` 表示结果。`promotion.index`、`promotion.order` 和评分项的 `index` 都引用排序前的 0 基候选下标，`order` 按总分列出已评分项；Session 保留首选门槛及受保护槽位后应用尾部顺序。`before_rank` 为 1 基名次。诊断报告含本次显式提供的明文前文，公开前需自行检查内容。
+报告保留每次查询前后的候选身份，以及语言、词库、个人参数与次数的评分贡献。旧 `select` 的 `selection` 字段保持原样；`selects` 对应的 `selections` 数组记录各步实际提交的文本、消费字节和剩余拼音，`after` 仍重新查询原整串。结束时 flush 并重新加载，比较完整候选与评分、快照字节；`reload_preserved_rankings` 和 `reload_preserved_snapshot` 表示结果。`promotion.index`、`promotion.order` 和评分项的 `index` 都引用排序前的 0 基候选下标，`order` 按总分列出已评分项；Session 保留首选门槛及受保护槽位后应用尾部顺序。`before_rank` 为排序前的 1 基名次；仅在浏览时追加的词条没有参与排序，此项为 `null`。诊断报告含本次显式提供的明文前文，公开前需自行检查内容。
 
 ## CLI 评估
 

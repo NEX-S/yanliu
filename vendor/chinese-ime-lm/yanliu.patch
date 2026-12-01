@@ -19,11 +19,10 @@
  
  mod weights;
  
-@@ -18,6 +7,26 @@
- use std::sync::Arc;
+@@ -19,6 +8,26 @@
  
  use weights::{Tensor, Weights};
-+
+ 
 +fn log_softmax_terms(logits: &[f32]) -> (f32, f64) {
 +    let mut highest = f32::NEG_INFINITY;
 +    for logit in logits.iter() {
@@ -43,9 +42,10 @@
 +        *logit = ((f64::from(*logit) - f64::from(highest)) - lnsum) as f32;
 +    }
 +}
- 
++
  /// A weight matrix, kept in whatever precision the file stored it in.
  ///
+ /// Quantized matrices are not expanded on load. A per-output-row scale is a constant factor for the
 @@ -34,12 +43,69 @@
          self.inner.len()
      }
@@ -121,11 +121,10 @@
          }
      }
  
-@@ -56,51 +122,6 @@
-         }
+@@ -57,51 +123,6 @@
      }
  }
--
+ 
 -/// `CandidateSource` values meaning an exact full-key hit in a dictionary. The ordering is defined
 -/// by `quanpin/word_lattice.h` in the engine: `Database` is 0 and `UserDatabase` is 1.
 -pub const DICTIONARY_SOURCES: [u8; 2] = [0, 1];
@@ -170,14 +169,16 @@
 -/// answer the same key — two in almost every real case — so this is a ceiling on the worst case
 -/// rather than a limit that normally binds.
 -const COMPARED: usize = 9;
- 
+-
  const UNK: u32 = 1;
  const BOS: u32 = 2;
-@@ -183,14 +204,15 @@
+ 
+@@ -183,14 +204,16 @@
  
  /// The per-layer keys and values for a prefix, so that scoring several candidates against the same
  /// committed text runs the prefix once instead of once per candidate.
 -struct Prefix {
++#[derive(Clone)]
 +pub struct Prefix {
      length: usize,
      keys: Vec<Vec<f32>>,
@@ -194,7 +195,7 @@
  }
  
  /// Everything one candidate's run passed through, so that a later run agreeing with part of it can
-@@ -201,10 +223,12 @@
+@@ -201,10 +224,12 @@
      base: usize,
      keys: Vec<Vec<f32>>,
      values: Vec<Vec<f32>>,
@@ -209,7 +210,7 @@
  }
  
  impl TailRun {
-@@ -212,8 +236,13 @@
+@@ -212,8 +237,13 @@
      ///
      /// The keys and values are truncated rather than rebuilt: position `taken`'s cache is the
      /// leading part of the one already held.
@@ -224,7 +225,7 @@
          (
              Prefix {
                  length: self.base + taken,
-@@ -223,7 +252,9 @@
+@@ -223,7 +253,9 @@
                      .iter()
                      .map(|value| value[..width].to_vec())
                      .collect(),
@@ -235,7 +236,7 @@
              },
              self.cumulative[taken - 1],
          )
-@@ -231,14 +262,14 @@
+@@ -231,14 +263,14 @@
  
      /// This run's leading `taken` positions followed by `rest`, as one run over the whole
      /// candidate, so the next keystroke can resume anywhere along it.
@@ -253,7 +254,7 @@
                  .chain(rest.hidden)
                  .collect(),
              cumulative: self.cumulative[..taken]
-@@ -246,6 +277,7 @@
+@@ -246,6 +278,7 @@
                  .copied()
                  .chain(rest.cumulative.iter().map(|value| carried + value))
                  .collect(),
@@ -261,7 +262,7 @@
          }
      }
  }
-@@ -405,19 +437,101 @@
+@@ -405,19 +438,101 @@
          self.config.context
      }
  
@@ -370,7 +371,7 @@
          if candidates.is_empty() {
              return Vec::new();
          }
-@@ -446,6 +560,7 @@
+@@ -446,6 +561,7 @@
          tokens
      }
  
@@ -378,7 +379,7 @@
      fn score_against(&self, prefix: &Prefix, candidates: &[&str]) -> Vec<f32> {
          candidates
              .iter()
-@@ -510,44 +625,44 @@
+@@ -510,44 +626,44 @@
          }
          let last = (tokens.len() - 1) * n_embd;
          let last_hidden = layer_norm(&x[last..], &self.final_weight, &self.final_bias, n_embd);
@@ -402,9 +403,7 @@
      }
  
 -    /// The same run, keeping everything it passed through rather than only the total.
-+    /// Retains the states needed to score a candidate. Its last token only needs the preceding
-+    /// state, so leave it unadvanced; later candidates can resume before that token.
-     ///
+-    ///
 -    /// `score_tail` builds the extended keys and values in order to attend over them and then drops
 -    /// them, along with the hidden state at every position and the running sum. Those are what a
 -    /// caller needs to stop part-way through a candidate and resume somewhere else, which is the
@@ -416,7 +415,9 @@
 -    /// character or two as a syllable completes — so a resume point that only exists at the end of
 -    /// a candidate is one almost nothing matches. Position-wise, the shared stretch is reusable
 -    /// however far it runs.
--    ///
++    /// Retains the states needed to score a candidate. Its last token only needs the preceding
++    /// state, so leave it unadvanced; later candidates can resume before that token.
+     ///
 -    /// The keys and values are stored whole and truncated when resumed: position `k`'s cache is a
 -    /// prefix of the full one, so a shorter resume costs a slice rather than a separate copy. Cost
 -    /// is therefore linear in the candidate's length, not quadratic.
@@ -445,7 +446,7 @@
          let mut keys_out = Vec::with_capacity(self.blocks.len());
          let mut values_out = Vec::with_capacity(self.blocks.len());
          for (layer, block) in self.blocks.iter().enumerate() {
-@@ -559,12 +674,14 @@
+@@ -559,12 +675,14 @@
                  n_embd,
                  3 * n_embd,
              );
@@ -464,7 +465,7 @@
              let projected = linear(
                  &attended,
                  &block.proj_weight,
-@@ -583,24 +700,25 @@
+@@ -583,24 +701,25 @@
  
          // Position i predicts token i + 1. The opening character is therefore predicted by the last
          // prefix position, and every later one by the tail position before it.
@@ -501,7 +502,7 @@
          }
      }
  
-@@ -634,44 +752,20 @@
+@@ -634,46 +753,22 @@
      /// the most expensive step per scored character.
      fn log_probability(&self, hidden: &[f32], token: u32) -> f32 {
          let token = (token as usize).min(self.config.vocab - 1);
@@ -532,8 +533,8 @@
 +        self.token.write_gemv(hidden, n_embd, &mut logits);
 +        log_softmax_in_place(&mut logits);
          logits
--    }
--
+     }
+ 
 -    /// log P(next character | text), over the whole vocabulary.
 -    ///
 -    /// This is the primitive a search needs: reranking asks the model to judge finished strings,
@@ -551,10 +552,12 @@
 -    /// The identifier this model uses for `character`, when it has one.
 -    pub fn token(&self, character: char) -> Option<u32> {
 -        self.index.get(&character).copied()
-     }
- 
+-    }
+-
      fn attention(&self, q: &[f32], k: &[f32], v: &[f32], rows: usize, offset: usize) -> Vec<f32> {
-@@ -723,16 +817,11 @@
+         let n_embd = self.config.n_embd;
+         let heads = self.config.n_head;
+@@ -723,16 +818,13 @@
      /// Only the cached prefix belongs to one session.
      model: Arc<SentenceModel>,
      cached: Option<(Vec<u32>, Prefix)>,
@@ -573,18 +576,21 @@
 +    resume: Vec<(Vec<u32>, Arc<TailRun>)>,
 +    /// Search seeds live only until ranking or the next search, including neutral-score frames.
 +    ranked_len: usize,
++    // Only the first beam of the last completed search, under the same effective root.
++    openings: Vec<(String, Arc<Prefix>)>,
  }
  
  impl Reranker {
-@@ -741,6 +830,7 @@
+@@ -741,6 +833,8 @@
              model,
              cached: None,
              resume: Vec::new(),
 +            ranked_len: 0,
++            openings: Vec::new(),
          }
      }
  
-@@ -748,79 +838,56 @@
+@@ -748,79 +842,65 @@
          &self.model
      }
  
@@ -644,25 +650,6 @@
 -            if *score > scores[best] {
 -                best = index;
 -            }
--        }
--        (best != 0).then(|| considered[best])
--    }
--
--    /// Mean log-probability per character for each candidate, in the order given.
--    ///
--    /// Exposed because the model's opinion is only one term in the decision: combining it with the
--    /// evidence the engine already has is a different question from letting it decide alone, and
--    /// answering that question needs the numbers rather than the verdict.
--    pub fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
--        self.score(context, candidates)
--    }
--
--    fn score(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
--        let longest = candidates
--            .iter()
--            .map(|text| text.chars().count())
--            .max()
--            .unwrap_or(0);
 +        reserve: usize,
 +    ) -> Result<(&Self, &Prefix), ModelError> {
 +        self.resume.truncate(self.ranked_len);
@@ -671,7 +658,8 @@
 +                "{reserve} output characters leave no BOS position in a {}-position model",
 +                self.model.config.context
 +            )));
-+        }
+         }
+-        (best != 0).then(|| considered[best])
 +        self.cache_prefix(context, reserve);
 +        Ok((
 +            self,
@@ -679,23 +667,39 @@
 +        ))
 +    }
 +
-+    /// Reuse a known nonempty path from the previous ranking under the prepared root.
-+    pub fn reuse_prefix(&self, text: &str) -> Option<Prefix> {
++    /// Reuse the previous opening beam or a nonempty path from ranking under this root.
++    pub fn reuse_prefix(&self, text: &str) -> Option<Arc<Prefix>> {
++        if let Some((_, prefix)) = self.openings.iter().find(|(opening, _)| opening == text) {
++            return Some(Arc::clone(prefix));
++        }
 +        let tokens = self.model.encode(text);
 +        let (_, run) = self.resume.iter().rev().find(|(previous, run)| {
 +            previous.starts_with(&tokens)
 +                && tokens.len() <= run.hidden.len() / self.model.config.n_embd
 +        })?;
-+        Some(
++        Some(Arc::new(
 +            run.resume(tokens.len(), self.model.config.n_embd, &self.model)
 +                .0,
-+        )
-+    }
-+
-+    /// Retain the parents of the final search beam without running its last characters twice.
-+    pub fn retain_search_prefixes(&mut self, prefixes: Vec<(String, Prefix)>) {
++        ))
+     }
+ 
+-    /// Mean log-probability per character for each candidate, in the order given.
+-    ///
+-    /// Exposed because the model's opinion is only one term in the decision: combining it with the
+-    /// evidence the engine already has is a different question from letting it decide alone, and
+-    /// answering that question needs the numbers rather than the verdict.
+-    pub fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+-        self.score(context, candidates)
++    /// Finished parents feed ranking; opening states can survive a change of pinyin suffix.
++    pub fn retain_search_prefixes(
++        &mut self,
++        parents: Vec<(String, Arc<Prefix>)>,
++        openings: Vec<(String, Arc<Prefix>)>,
++    ) {
++        self.openings = openings;
 +        self.resume
-+            .extend(prefixes.into_iter().map(|(text, prefix)| {
++            .extend(parents.into_iter().map(|(text, prefix)| {
++                let prefix = Arc::try_unwrap(prefix).unwrap_or_else(|shared| (*shared).clone());
 +                let run = TailRun {
 +                    base: prefix.length - prefix.cumulative.len(),
 +                    keys: prefix.keys,
@@ -706,19 +710,25 @@
 +                };
 +                (self.model.encode(&text), Arc::new(run))
 +            }));
-+    }
-+
+     }
+ 
+-    fn score(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+-        let longest = candidates
+-            .iter()
+-            .map(|text| text.chars().count())
+-            .max()
+-            .unwrap_or(0);
 +    fn cache_prefix(&mut self, context: &str, longest: usize) {
          // Keyed on the tokens rather than the context string, because two different contexts that
          // truncate to the same window are the same prefix and must not invalidate each other.
          let tokens = self.model.prefix_tokens(context, longest);
-@@ -833,11 +900,33 @@
+@@ -833,11 +913,34 @@
              self.cached = Some((tokens, prefix));
              // Every resume point hangs off the old prefix and means nothing against a new one.
              self.resume.clear();
--        }
 +            self.ranked_len = 0;
-+        }
++            self.openings.clear();
+         }
 +    }
 +
 +    /// Mean log-probability per character for each candidate, in the order given.
@@ -748,15 +758,10 @@
          let mut scores = Vec::with_capacity(candidates.len());
          for text in candidates {
              let tail = self.model.encode(text);
-@@ -852,77 +941,94 @@
+@@ -852,80 +955,97 @@
                  .saturating_sub(prefix.length)
                  .max(1);
              let tail = &tail[..tail.len().min(limit)];
--
--            // How far this candidate agrees with the furthest-agreeing run from last time. One
--            // short of `tail.len()` at most: a resume has to leave a token to run, both because
--            // the run needs one and because a candidate with nothing left to score has no term.
--            let shared = self
 +            // The prefix already predicts every first character; a single character has no
 +            // continuation to run or state worth retaining for the next decision.
 +            if tail.len() == 1 {
@@ -767,9 +772,8 @@
 +
 +            // A complete match needs neither a new last-token run nor a new output projection.
 +            if let Some((_, run)) = self
-                 .resume
-                 .iter()
--                .map(|(tokens, _)| {
++                .resume
++                .iter()
 +                .rev()
 +                .chain(next.iter().rev())
 +                .find(|(tokens, _)| tokens.as_slice() == tail)
@@ -779,12 +783,17 @@
 +                next.push((tail.to_vec(), run));
 +                continue;
 +            }
-+
+ 
+-            // How far this candidate agrees with the furthest-agreeing run from last time. One
+-            // short of `tail.len()` at most: a resume has to leave a token to run, both because
+-            // the run needs one and because a candidate with nothing left to score has no term.
+-            let shared = self
 +            // Complete matches were handled above; a partial match leaves at least one token
 +            // for run_tail, using the furthest-agreeing previous or current candidate.
 +            let previous = self
-+                .resume
-+                .iter()
+                 .resume
+                 .iter()
+-                .map(|(tokens, _)| {
 +                .map(|(tokens, run)| {
                      let agreed = tokens
                          .iter()
@@ -793,9 +802,9 @@
                          .count();
 -                    agreed.min(tail.len() - 1)
 +                    agreed.min(tail.len() - 1).min(run.hidden.len() / n_embd)
-                 })
-                 .enumerate()
-                 .max_by_key(|(_, agreed)| *agreed);
++                })
++                .enumerate()
++                .max_by_key(|(_, agreed)| *agreed);
 +            let current = next
 +                .iter()
 +                .map(|(tokens, run)| {
@@ -806,9 +815,9 @@
 +                        .count()
 +                        .min(tail.len() - 1)
 +                        .min(run.hidden.len() / n_embd)
-+                })
-+                .enumerate()
-+                .max_by_key(|(_, agreed)| *agreed);
+                 })
+                 .enumerate()
+                 .max_by_key(|(_, agreed)| *agreed);
 +            // Keep the previous-call source on ties, including its existing max_by_key tie rule.
 +            let shared = match (previous, current) {
 +                (old, Some((index, agreed))) if agreed > old.map_or(0, |(_, n)| n) => {
@@ -852,9 +861,9 @@
          self.resume = next;
 +        self.ranked_len = self.resume.len();
          scores
--    }
--}
--
+     }
+ }
+ 
 -/// Which candidates may be compared, or `None` when the decision should be declined.
 -///
 -/// Separate from scoring and free of the model, because this is the part that decides what the
@@ -891,10 +900,13 @@
 -    match sources.first() {
 -        Some(source) => !DICTIONARY_SOURCES.contains(source),
 -        None => false,
-     }
- }
- 
-@@ -956,14 +1062,264 @@
+-    }
+-}
+-
+ /// Independent accumulators rather than one running sum.
+ ///
+ /// A single accumulator makes every multiply-add wait for the previous one, so the loop runs at the
+@@ -956,16 +1076,266 @@
  fn linear(x: &[f32], w: &Matrix, bias: &[f32], inputs: usize, outputs: usize) -> Vec<f32> {
      let rows = x.len() / inputs;
      let mut out = vec![0.0; rows * outputs];
@@ -910,8 +922,8 @@
          }
      }
      out
-+}
-+
+ }
+ 
 +/// Eight independent output rows. Each row keeps the eight-lane sum of `dot_i8`; the rows do not
 +/// share accumulators, so a row's bits match scoring it alone.
 +fn dot8(x: &[f32], rows: [&[i8]; 8]) -> [f32; 8] {
@@ -1161,29 +1173,24 @@
 +        third[row] = dot_i8(x[2], weights) * scales[row];
 +        fourth[row] = dot_i8(x[3], weights) * scales[row];
 +    }
- }
- 
++}
++
  /// The quantized counterpart of `dot`, with the same eight independent accumulators and the same
-@@ -1036,76 +1392,625 @@
+ /// reason for them. The row's scale is applied by the caller, once, rather than to every value:
+ /// that is the whole point of keeping the weights as `i8`.
+@@ -1036,76 +1406,637 @@
  
  #[cfg(test)]
  mod tests {
 -    use super::{comparable, erf, gelu, should_rerank, CandidateFacts};
--
++    use super::{erf, gelu};
+ 
 -    /// `answers_key` per candidate, with no candidate an exact dictionary hit.
 -    fn answering(flags: &[bool]) -> impl Fn(usize) -> CandidateFacts + '_ {
 -        move |index| CandidateFacts {
 -            answers_key: flags[index],
 -            trusted_dictionary_hit: false,
--        }
--    }
-+    use super::{erf, gelu};
- 
-     #[test]
--    fn only_candidates_answering_the_key_are_compared() {
--        // A prefix and a completion sit among the full answers and stay out of the comparison.
--        let flags = [true, false, true, false, true];
--        assert_eq!(comparable(5, &answering(&flags)), Some(vec![0, 2, 4]));
++    #[test]
 +    fn stable_normalizer_matches_independent_f64_mass_and_shifts() {
 +        fn ulp32(value: f64) -> f64 {
 +            let exponent = ((value as f32).to_bits() >> 23) & 255;
@@ -1244,22 +1251,22 @@
 +                    assert!((mass - 1.0).abs() <= 5e-6);
 +                }
 +            }
-+        }
-+    }
-+
+         }
+     }
+ 
 +    fn reranker() -> super::Reranker {
 +        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
 +            .join("../../data/models/sentence-model.safetensors");
 +        let model = super::SentenceModel::load(&std::fs::read(path).expect("model asset"))
 +            .expect("valid model");
 +        super::Reranker::new(std::sync::Arc::new(model))
-     }
- 
++    }
++
      #[test]
--    fn differing_character_counts_are_compared_when_both_answer_the_key() {
--        // The case the old length proxy dropped: `xian` reads as 现 or as 西安, both consuming the
--        // key. Nothing here looks at the text, which is the point — length is not the criterion.
--        assert_eq!(comparable(2, &answering(&[true, true])), Some(vec![0, 1]));
+-    fn only_candidates_answering_the_key_are_compared() {
+-        // A prefix and a completion sit among the full answers and stay out of the comparison.
+-        let flags = [true, false, true, false, true];
+-        assert_eq!(comparable(5, &answering(&flags)), Some(vec![0, 2, 4]));
 +    fn constrained_steps_match_full_tail_and_reject_unknown_characters() {
 +        let mut scorer = reranker();
 +        let (prepared, root) = scorer.prefix("昨天", 3).unwrap();
@@ -1277,10 +1284,10 @@
      }
  
      #[test]
--    fn a_trusted_dictionary_hit_in_the_lead_declines_the_decision() {
--        let facts = |index: usize| CandidateFacts {
--            answers_key: true,
--            trusted_dictionary_hit: index == 0,
+-    fn differing_character_counts_are_compared_when_both_answer_the_key() {
+-        // The case the old length proxy dropped: `xian` reads as 现 or as 西安, both consuming the
+-        // key. Nothing here looks at the text, which is the point — length is not the criterion.
+-        assert_eq!(comparable(2, &answering(&[true, true])), Some(vec![0, 1]));
 +    fn search_parents_feed_ranking_and_expire_after_a_skipped_decision() {
 +        fn parent(scorer: &mut super::Reranker, context: &str, reserve: usize) -> super::Prefix {
 +            let (prepared, root) = scorer.prefix(context, reserve).unwrap();
@@ -1297,12 +1304,12 @@
 +        scorer.log_probabilities("昨天", &["今天去", "明天来"]);
 +        let ranked = scorer.resume.len();
 +        let seed = parent(&mut scorer, "昨天", 3);
-+        scorer.retain_search_prefixes(vec![("我们".into(), seed)]);
++        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
 +        assert_eq!(scorer.resume.len(), ranked + 1);
 +        // A protected/neutral frame never scores. Starting another search must drop its seeds.
 +        let seed = parent(&mut scorer, "昨天", 3);
 +        assert_eq!(scorer.resume.len(), ranked);
-+        scorer.retain_search_prefixes(vec![("我们".into(), seed)]);
++        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
 +        let actual = scorer.log_probabilities("昨天", &candidates);
 +        for (actual, expected) in actual.iter().zip(expected) {
 +            assert!((actual - expected).abs() <= 1e-5);
@@ -1318,13 +1325,8 @@
 +                .advance(&[(&reused, '一')])
 +                .unwrap()
 +                .remove(0)
-         };
--        assert_eq!(comparable(3, &facts), None);
--        // The same hit anywhere but the lead is only another candidate; it does not veto.
--        let trailing = |index: usize| CandidateFacts {
--            answers_key: true,
--            trusted_dictionary_hit: index == 2,
-+        scorer.retain_search_prefixes(vec![("我们一".into(), seed)]);
++        };
++        scorer.retain_search_prefixes(vec![("我们一".into(), seed.into())], vec![]);
 +        let candidates = ["我们一起", "我们一同"];
 +        let actual = scorer.log_probabilities("昨天", &candidates);
 +        let expected = reranker().log_probabilities("昨天", &candidates);
@@ -1335,13 +1337,17 @@
 +        // Reserving a different output length near the window edge changes the effective root.
 +        let context = "昨天".repeat(40);
 +        let seed = parent(&mut scorer, &context, 5);
-+        scorer.retain_search_prefixes(vec![("我们".into(), seed)]);
++        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
 +        let actual = scorer.log_probabilities(&context, &candidates);
 +        let expected = reranker().log_probabilities(&context, &candidates);
 +        assert_eq!(actual, expected);
-+    }
-+
-+    #[test]
+     }
+ 
+     #[test]
+-    fn a_trusted_dictionary_hit_in_the_lead_declines_the_decision() {
+-        let facts = |index: usize| CandidateFacts {
+-            answers_key: true,
+-            trusted_dictionary_hit: index == 0,
 +    fn search_reuses_only_the_matching_root_and_character_prefix() {
 +        let mut scorer = reranker();
 +        scorer.log_probabilities("昨天", &["我今天去上班", "我今天去工作"]);
@@ -1353,7 +1359,11 @@
 +                .map(|row| row.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
 +                .collect::<Vec<_>>()
          };
--        assert_eq!(comparable(3, &trailing), Some(vec![0, 1, 2]));
+-        assert_eq!(comparable(3, &facts), None);
+-        // The same hit anywhere but the lead is only another candidate; it does not veto.
+-        let trailing = |index: usize| CandidateFacts {
+-            answers_key: true,
+-            trusted_dictionary_hit: index == 2,
 +        assert!(prepared.reuse_prefix("我今天去上班").is_none());
 +        for text in ["我", "我今", "我今天"] {
 +            let reused = prepared.reuse_prefix(text).unwrap();
@@ -1379,7 +1389,19 @@
 +                    .collect::<Vec<_>>()
 +            );
 +        }
++        let opening = model.advance(&[(root, '你')]).unwrap().pop().unwrap();
++        let next = model.next_log_probability(&opening, '好');
++        scorer.retain_search_prefixes(vec![], vec![("你".into(), opening.into())]);
++        scorer.log_probabilities("昨天", &["我们", "我来"]);
++        let (prepared, _) = scorer.prefix("昨天", 8).unwrap();
++        assert_eq!(
++            prepared
++                .model()
++                .next_log_probability(&prepared.reuse_prefix("你").unwrap(), '好'),
++            next
++        );
 +        let (prepared, _) = scorer.prefix("前天", 8).unwrap();
++        assert!(prepared.reuse_prefix("你").is_none());
 +        assert!(prepared.reuse_prefix("我").is_none());
 +
 +        let context = "昨天".repeat(40);
@@ -1389,12 +1411,9 @@
 +            prepared.reuse_prefix("我").is_none(),
 +            "different window must drop old runs"
 +        );
-     }
- 
-     #[test]
--    fn a_leader_that_does_not_answer_the_key_declines_the_decision() {
--        // Promoting over a prefix would compare readings of two different keys.
--        assert_eq!(comparable(3, &answering(&[false, true, true])), None);
++    }
++
++    #[test]
 +    fn a_scored_last_token_is_advanced_before_becoming_a_search_parent() {
 +        let mut scorer = reranker();
 +        let candidates = ["我们", "我们去", "我们来", "我们"];
@@ -1412,21 +1431,18 @@
 +                .advance(&[(&first, '们')])
 +                .unwrap()
 +                .remove(0)
-+        };
-+        scorer.retain_search_prefixes(vec![("我们".into(), parent)]);
+         };
+-        assert_eq!(comparable(3, &trailing), Some(vec![0, 1, 2]));
++        scorer.retain_search_prefixes(vec![("我们".into(), parent.into())], vec![]);
 +        let candidates = ["我们去", "我们来"];
 +        let actual = scorer.log_probabilities("昨天", &candidates);
 +        let expected = reranker().log_probabilities("昨天", &candidates);
 +        for (actual, expected) in actual.iter().zip(expected) {
 +            assert!((actual - expected).abs() <= 1e-5);
 +        }
-     }
- 
-     #[test]
--    fn fewer_than_two_comparable_candidates_declines_the_decision() {
--        assert_eq!(comparable(0, &answering(&[])), None);
--        assert_eq!(comparable(1, &answering(&[true])), None);
--        assert_eq!(comparable(3, &answering(&[true, false, false])), None);
++    }
++
++    #[test]
 +    fn independent_branches_keep_single_step_bits() {
 +        let mut scorer = reranker();
 +        let (prepared, root) = scorer.prefix("昨天", 6).unwrap();
@@ -1476,14 +1492,9 @@
 +                    .collect::<Vec<_>>()
 +            );
 +        }
-     }
- 
-     #[test]
--    fn the_comparison_is_capped_and_keeps_the_leader() {
--        let flags = [true; 12];
--        let considered = comparable(12, &answering(&flags)).expect("all answer the key");
--        assert_eq!(considered.len(), super::COMPARED);
--        assert_eq!(considered[0], 0);
++    }
++
++    #[test]
 +    fn batched_quantized_dots_match_single_rows() {
 +        let width = 192;
 +        let rows = 17;
@@ -1521,18 +1532,9 @@
 +            let alone = super::dot_i8(&x, &values[start..start + width]) * scales[row];
 +            assert_eq!(out[row].to_bits(), alone.to_bits());
 +        }
-     }
- 
-     #[test]
--    fn gate_follows_the_leading_candidate_only() {
--        // Database and UserDatabase lead: the dictionary knows the whole key, leave it alone.
--        assert!(!should_rerank(&[0, 8, 9]));
--        assert!(!should_rerank(&[1, 8]));
--        // Lattice or fallback leads: no frequency evidence, so the model is worth consulting.
--        assert!(should_rerank(&[8, 0, 0]));
--        assert!(should_rerank(&[9, 0]));
--        // Nothing to reorder.
--        assert!(!should_rerank(&[]));
++    }
++
++    #[test]
 +    fn matrix_batches_preserve_single_row_bits_and_bias() {
 +        for (width, outputs) in [
 +            (192_usize, 17_usize),
@@ -1677,9 +1679,12 @@
 +                }
 +            }
 +        }
-+    }
-+
-+    #[test]
+     }
+ 
+     #[test]
+-    fn a_leader_that_does_not_answer_the_key_declines_the_decision() {
+-        // Promoting over a prefix would compare readings of two different keys.
+-        assert_eq!(comparable(3, &answering(&[false, true, true])), None);
 +    fn joined_runs_resume_at_the_actual_last_hidden_and_interior_positions() {
 +        let scorer = reranker();
 +        let model = scorer.model();
@@ -1718,9 +1723,13 @@
 +                }
 +            }
 +        }
-+    }
-+
-+    #[test]
+     }
+ 
+     #[test]
+-    fn fewer_than_two_comparable_candidates_declines_the_decision() {
+-        assert_eq!(comparable(0, &answering(&[])), None);
+-        assert_eq!(comparable(1, &answering(&[true])), None);
+-        assert_eq!(comparable(3, &answering(&[true, false, false])), None);
 +    fn resumed_scores_keep_exact_bits() {
 +        let mut scorer = reranker();
 +        let first = ["我今天去上班", "我今天去工作"];
@@ -1732,9 +1741,14 @@
 +        let backward = again.log_probabilities("昨天", &["我今天去工作", "我今天去上班"]);
 +        assert_eq!(forward[0].to_bits(), backward[1].to_bits());
 +        assert_eq!(forward[1].to_bits(), backward[0].to_bits());
-+    }
-+
-+    #[test]
+     }
+ 
+     #[test]
+-    fn the_comparison_is_capped_and_keeps_the_leader() {
+-        let flags = [true; 12];
+-        let considered = comparable(12, &answering(&flags)).expect("all answer the key");
+-        assert_eq!(considered.len(), super::COMPARED);
+-        assert_eq!(considered[0], 0);
 +    fn single_characters_use_the_prefix_distribution_with_exact_score_bits() {
 +        let mut scorer = reranker();
 +        for context in ["", "医生调整了药物的", &"昨天".repeat(50)] {
@@ -1779,9 +1793,18 @@
 +        let after = scorer.log_probabilities("昨天", &candidates);
 +        let mut fresh = super::Reranker::new(std::sync::Arc::clone(&scorer.model));
 +        assert_eq!(after, fresh.log_probabilities("昨天", &candidates));
-+    }
-+
-+    #[test]
+     }
+ 
+     #[test]
+-    fn gate_follows_the_leading_candidate_only() {
+-        // Database and UserDatabase lead: the dictionary knows the whole key, leave it alone.
+-        assert!(!should_rerank(&[0, 8, 9]));
+-        assert!(!should_rerank(&[1, 8]));
+-        // Lattice or fallback leads: no frequency evidence, so the model is worth consulting.
+-        assert!(should_rerank(&[8, 0, 0]));
+-        assert!(should_rerank(&[9, 0]));
+-        // Nothing to reorder.
+-        assert!(!should_rerank(&[]));
 +    fn changed_effective_prefix_invalidates_resume_state() {
 +        let mut scorer = reranker();
 +        let candidates = ["今天", "明天"];

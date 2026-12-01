@@ -67,6 +67,7 @@ impl Decoder {
             prefix: None,
         }];
         let mut finished: Vec<Finished> = Vec::new();
+        let mut openings = Vec::new();
         for length in 1..=longest {
             if !still_current() {
                 return Ok(None);
@@ -157,19 +158,24 @@ impl Decoder {
                 let mut fresh = fresh.into_iter();
                 prefixes.extend(cached.into_iter().map(|cached| {
                     cached.unwrap_or_else(|| {
-                        fresh.next().expect("every uncached branch was advanced")
+                        Arc::new(fresh.next().expect("every uncached branch was advanced"))
                     })
                 }));
             }
             let next = continuing
                 .into_iter()
                 .zip(prefixes)
-                .map(|(extension, prefix)| Path {
-                    text: extension.text,
-                    end: extension.end,
-                    language: extension.language,
-                    score: extension.score,
-                    prefix: Some(Arc::new(prefix)),
+                .map(|(extension, prefix)| {
+                    if length == 1 {
+                        openings.push((extension.text.clone(), Arc::clone(&prefix)));
+                    }
+                    Path {
+                        text: extension.text,
+                        end: extension.end,
+                        language: extension.language,
+                        score: extension.score,
+                        prefix: Some(prefix),
+                    }
                 })
                 .collect();
             finished.sort_by(|a, b| {
@@ -203,16 +209,7 @@ impl Decoder {
             }
             candidates.push(path.candidate);
         }
-        reranker.retain_search_prefixes(
-            parents
-                .into_iter()
-                .map(|(text, prefix)| {
-                    let prefix = Arc::try_unwrap(prefix)
-                        .unwrap_or_else(|_| panic!("search released all other parent references"));
-                    (text, prefix)
-                })
-                .collect(),
-        );
+        reranker.retain_search_prefixes(parents, openings);
         Ok(Some(candidates))
     }
 

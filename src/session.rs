@@ -63,6 +63,7 @@ pub struct Session {
     cursor: usize,
     revision: u64,
     candidates: Vec<Candidate>,
+    browsed: bool,
     context: String,
     pending_selection: Option<(String, String)>,
     feedback: Option<Vec<(usize, f32)>>,
@@ -79,6 +80,7 @@ impl Session {
             cursor: 0,
             revision: 0,
             candidates: Vec::new(),
+            browsed: false,
             context: String::new(),
             pending_selection: None,
             feedback: None,
@@ -95,6 +97,13 @@ impl Session {
     }
     pub fn candidates(&self) -> &[Candidate] {
         &self.candidates
+    }
+    pub fn browse(&mut self) {
+        if !self.browsed {
+            self.decoder.browse(&self.input, &mut self.candidates);
+            self.browsed = true;
+            self.revision += 1;
+        }
     }
     pub fn context(&self) -> &str {
         &self.context
@@ -208,10 +217,13 @@ impl Session {
         Some(text)
     }
     pub fn reset(&mut self) {
+        self.context.clear();
+        self.cancel_input();
+    }
+    pub(crate) fn cancel_input(&mut self) {
         self.pending_selection = None;
         self.input.clear();
         self.cursor = 0;
-        self.context.clear();
         self.refresh();
     }
     pub fn set_context(&mut self, context: &str) -> bool {
@@ -344,13 +356,14 @@ impl Session {
         });
         Some(self.candidates != previous)
     }
-    fn append_context(&mut self, text: &str) {
+    pub(crate) fn append_context(&mut self, text: &str) {
         let context = format!("{}{text}", self.context);
         if !self.set_context(&context) {
             self.refresh();
         }
     }
     fn refresh(&mut self) {
+        self.browsed = false;
         self.feedback = None;
         self.revision += 1;
         let Some(mut candidates) = self

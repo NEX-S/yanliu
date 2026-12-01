@@ -67,6 +67,7 @@ python3 scripts/fetch_assets.py
 - 单引号分隔音节。输入 `ji'cheng` 时，可以先选“吉”，再接着输入 `cheng`。
 - 全拼和简拼可以用单引号分开，例如 `xi'anq` 可选择“西安区”，确认后会记住这串输入的选择。
 - 单字母可快捷选单字，例如输入 `l` 选择“来”；明确选择后会记住偏好。继续输入到 `lai` 时仍按正常拼音转换。
+- 四字词可输全拼或每个音节的首字母，例如 `anbudangche` 或 `abdc` 选“安步当车”。查生僻字时输入完整音节，再翻页，例如 `da` 可翻到“龘”。
 
 明确选过的词会记在本机；同一串拼音连续分段选完后，也会记住完整输入和组合文本。即使后来未出现在词库候选中，也可从个人记录中召回。学习记录可以查看、清除或关闭；密码等敏感字段直接透传，不参与学习。完整按键和配置见[使用手册](docs/USER-GUIDE.md)。
 
@@ -86,13 +87,15 @@ target/release/yanliu --model data/models/sentence-model.safetensors \
   decode xian --context 我去
 ```
 
-不带 `--model` 时只使用词库。`decode` 和 `evaluate` 不读写桌面选词记录；批量评估方法见[开发文档](docs/DEVELOPMENT.md#cli-评估)。
+不带 `--model` 时只使用词库。`decode` 列出包含翻页扩展在内的候选；`evaluate` 测量未浏览前的推荐列表。两者都不读写桌面选词记录。批量评估方法见[开发文档](docs/DEVELOPMENT.md#cli-评估)。
 
 排查“选过多次却没记住”时，可以用 [`learning replay`](docs/DEVELOPMENT.md#回放个人学习) 在全新目录中回放公开纠正，查看各项评分及保存、重载前后的结果。
 
 </details>
 
 ## 模型
+
+本机试用中文语境排序，见 [7M 语境折中模型与运行命令](data/model-cards/yanliu-7m-wise/README.md)。它保留了[上一版语境微调](data/model-cards/yanliu-7m-context/README.md)的部分同音词收益，在已观测的 2,000 条整句回归上恢复到通用 7M v4 水平。这份权重不随仓库分发，默认下载模型不变。
 
 默认下载仍是 `models-v2` 的 4M 权重，实际 448 万参数，INT8 文件约 4.73 MB。日常运行只用本机 CPU，不调用远端大模型；已有 CPU 安装升级保留已安装模型。
 

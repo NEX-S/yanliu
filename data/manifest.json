@@ -18,6 +18,15 @@
       "note": "Local single-character prior correction: 了/le uses 34812434, the cited BLCU character-frequency table row 3 (sheet1 C4); upstream weight 3481243 is about ten times lower. Other readings and all other upstream weights are unchanged. Source: https://faculty.blcu.edu.cn/xinghb/zh_CN/article/167473/content/1437.htm ; downloaded XLSX SHA-256 61f818732473e1d9e555383e7679c13f2e9c760d2752d50574f5a2e393bac6db. This is a character-frequency prior for the common reading, not a per-reading frequency estimate."
     },
     {
+      "path": "data/dictionaries/41448.dict.yaml",
+      "url": "https://raw.githubusercontent.com/iDvel/rime-ice/da1fbe602e38f26db846fa10120ee64c2b0324c0/cn_dicts/41448.dict.yaml",
+      "source": "iDvel/rime-ice",
+      "revision": "da1fbe602e38f26db846fa10120ee64c2b0324c0",
+      "license": "GPL-3.0; upstream header credits Unicode Unihan 16.0 and pinyin-data/zdic",
+      "sha256": "39102601365554433396fa64947010f5a15e7a2c27d22f6cce4d80775919e7bc",
+      "size": 387353
+    },
+    {
       "path": "data/dictionaries/base.dict.yaml",
       "url": "https://raw.githubusercontent.com/iDvel/rime-ice/da1fbe602e38f26db846fa10120ee64c2b0324c0/cn_dicts/base.dict.yaml",
       "source": "iDvel/rime-ice",
@@ -77,11 +86,11 @@
       "license": "Apache-2.0",
       "sha256": "826099e3b0b96a8a4d95a9705b9eba024dee17e2f7179fea2f495c0a5a7df1c8",
       "size": 48330,
-      "effective_sha256": "5c3cbf02a80f5e0639b41f4d2e2748932b9b059275140bf56d5cf00559034b59",
-      "effective_size": 82570,
+      "effective_sha256": "7c3873e3db4f78a0ba7aa4e8ae4bcf50f055f770eaf9984eb6e1f5d28ea86078",
+      "effective_size": 83826,
       "local_patch": {
         "path": "vendor/chinese-ime-lm/yanliu.patch",
-        "sha256": "f98e3426fc40e65db9ba480769c0f47e73bfc005dca7514448818dac8993fa34"
+        "sha256": "c6462a88bb929cff593d85bcca5d89da8797342f468f19fe01d726f11936de89"
       }
     },
     {

@@ -20,7 +20,7 @@ class EvaluateCliTests(unittest.TestCase):
         dictionaries.mkdir()
         (dictionaries / '8105.dict.yaml').write_text(
             '...\n你\tni\t100\n年\tnian\t200\n好\thao\t100\n你好\tni hao\t1000\n现\txian\t1000\n西安\txi an\t100\n')
-        for name in ['base.dict.yaml', 'ext.dict.yaml']:
+        for name in ['base.dict.yaml', 'ext.dict.yaml', '41448.dict.yaml']:
             (dictionaries / name).write_text('...\n')
         self.command = [str(BINARY), '--dictionary-dir', str(dictionaries)]
         self.environment = dict(os.environ, XDG_STATE_HOME=str(self.root / 'unused-state'))

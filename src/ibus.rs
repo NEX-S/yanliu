@@ -509,11 +509,6 @@ impl Engine {
             });
         }
     }
-    /// The highlight moved by `delta`, kept within the candidates.
-    fn moved(&self, delta: isize) -> usize {
-        let last = self.session.candidates().len().saturating_sub(1);
-        self.cursor.saturating_add_signed(delta).min(last)
-    }
     fn page_start(&self) -> usize {
         self.cursor / PAGE_SIZE * PAGE_SIZE
     }
@@ -556,9 +551,22 @@ impl Engine {
         .await
     }
     /// Move the highlight; a late ranking result would reorder candidates under it.
-    async fn navigate(&mut self, cursor: usize, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
-        self.cursor = cursor;
+    async fn navigate(
+        &mut self,
+        delta: isize,
+        wrap: bool,
+        emitter: &SignalEmitter<'_>,
+    ) -> zbus::Result<()> {
         self.invalidate();
+        self.session.browse();
+        let count = self.session.candidates().len();
+        if count > 0 {
+            self.cursor = if wrap {
+                (self.cursor as isize + delta).rem_euclid(count as isize) as usize
+            } else {
+                self.cursor.saturating_add_signed(delta).min(count - 1)
+            };
+        }
         self.publish(emitter).await
     }
     async fn clear(&mut self, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
@@ -603,16 +611,16 @@ impl Engine {
             return Ok(false);
         }
         let count = self.session.candidates().len();
-        if control_only && count > 0 {
-            let cursor = match keyval {
-                KEYSYM_LOWER_H => (self.cursor + count - 1) % count,
-                KEYSYM_LOWER_L => (self.cursor + 1) % count,
-                KEYSYM_LOWER_K => self.moved(-(PAGE_SIZE as isize)),
-                KEYSYM_LOWER_J => self.moved(PAGE_SIZE as isize),
+        if control_only && !self.session.input().is_empty() {
+            let (delta, wrap) = match keyval {
+                KEYSYM_LOWER_H => (-1, true),
+                KEYSYM_LOWER_L => (1, true),
+                KEYSYM_LOWER_K => (-(PAGE_SIZE as isize), false),
+                KEYSYM_LOWER_J => (PAGE_SIZE as isize, false),
                 _ => return Ok(false),
             };
-            self.navigate(cursor, &emitter).await?;
-            return Ok(true);
+            self.navigate(delta, wrap, &emitter).await?;
+            return Ok(!self.session.candidates().is_empty());
         }
         if state
             & (MODIFIER_CONTROL
@@ -662,24 +670,18 @@ impl Engine {
                 self.session.move_cursor(isize::MAX);
                 true
             }
-            KEYSYM_UP if active => {
-                self.cursor = self.moved(-1);
-                true
-            }
-            KEYSYM_DOWN if active => {
-                self.cursor = self.moved(1);
-                true
-            }
-            KEYSYM_PAGE_UP if active => {
-                self.cursor = self.moved(-(PAGE_SIZE as isize));
-                true
-            }
-            KEYSYM_PAGE_DOWN if active => {
-                self.cursor = self.moved(PAGE_SIZE as isize);
-                true
+            KEYSYM_UP | KEYSYM_DOWN | KEYSYM_PAGE_UP | KEYSYM_PAGE_DOWN if active => {
+                let delta = match keyval {
+                    KEYSYM_UP => -1,
+                    KEYSYM_DOWN => 1,
+                    KEYSYM_PAGE_UP => -(PAGE_SIZE as isize),
+                    _ => PAGE_SIZE as isize,
+                };
+                self.navigate(delta, false, &emitter).await?;
+                return Ok(true);
             }
             KEYSYM_ESCAPE if active => {
-                self.session.reset();
+                self.session.cancel_input();
                 true
             }
             KEYSYM_RETURN if active => {
@@ -726,7 +728,9 @@ impl Engine {
                     b'\\' => '、',
                     other => char::from(other),
                 };
-                Self::commit(&emitter, Some(punctuation.to_string())).await?;
+                let text = punctuation.to_string();
+                self.session.append_context(&text);
+                Self::commit(&emitter, Some(text)).await?;
                 true
             }
             _ => return Ok(false),
@@ -848,28 +852,26 @@ impl Engine {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         Ok(self
-            .navigate(self.moved(-(PAGE_SIZE as isize)), &emitter)
+            .navigate(-(PAGE_SIZE as isize), false, &emitter)
             .await?)
     }
     async fn page_down(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        Ok(self
-            .navigate(self.moved(PAGE_SIZE as isize), &emitter)
-            .await?)
+        Ok(self.navigate(PAGE_SIZE as isize, false, &emitter).await?)
     }
     async fn cursor_up(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        Ok(self.navigate(self.moved(-1), &emitter).await?)
+        Ok(self.navigate(-1, false, &emitter).await?)
     }
     async fn cursor_down(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        Ok(self.navigate(self.moved(1), &emitter).await?)
+        Ok(self.navigate(1, false, &emitter).await?)
     }
     #[zbus(property)]
     fn focus_id(&self) -> bool {
@@ -1265,6 +1267,7 @@ mod tests {
                 }
             }
             assert_eq!(commits, expected, "{input} {}", char::from(keyval));
+            assert_eq!(engine.get().await.session.context(), expected);
             assert!(engine.get().await.session.input().is_empty());
             assert_eq!(learning.revision(), u64::from(selects));
         }

@@ -15,7 +15,7 @@ class UserDictionaryCliTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='yanliu-user-dictionary-cli-')
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
-        for name in ('8105.dict.yaml', 'base.dict.yaml', 'ext.dict.yaml'):
+        for name in ('8105.dict.yaml', 'base.dict.yaml', 'ext.dict.yaml', '41448.dict.yaml'):
             (self.directory / name).write_text('...\n你\tni\t1\n', encoding='utf-8')
         self.user = self.directory / 'user.dict.yaml'
 

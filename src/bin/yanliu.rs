@@ -101,6 +101,7 @@ fn main() -> Result<()> {
                 let _ =
                     session.apply_candidates(snapshot.revision, snapshot.candidates, &promotion);
             }
+            session.browse();
             for (i, c) in session.candidates().iter().enumerate() {
                 println!(
                     "{}\t{}\tconsumed={}\t{:?}\t{:.4}",

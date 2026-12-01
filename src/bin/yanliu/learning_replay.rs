@@ -39,10 +39,11 @@ fn refine(
         .refine(&mut snapshot, decoder, || true)?
         .expect("synchronous CLI inference cannot be cancelled");
     let _ = session.apply_candidates(snapshot.revision, snapshot.candidates.clone(), &explanation);
+    session.browse();
     let candidates: Vec<_> = session.candidates().iter().map(|candidate| json!({
         "text": candidate.text, "consumed": candidate.consumed,
         "source": format!("{:?}", candidate.source), "score_bits": candidate.score.to_bits(),
-        "before_rank": snapshot.candidates.iter().position(|c| c == candidate).unwrap() + 1,
+        "before_rank": snapshot.candidates.iter().position(|c| c == candidate).map(|i| i + 1),
     })).collect();
     let mut result = json!({"promotion": explanation});
     result["candidates"] = Value::Array(candidates);

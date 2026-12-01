@@ -188,8 +188,9 @@ class PrivateBus:
     def input_context(self):
         path = self.call(IBUS, IBUS_PATH, IBUS, 'CreateInputContext', GLib.Variant('(s)', ('yanliu-test',))).unpack()[0]
         signals = self.record(CONTEXT, path)
-        # PREEDIT_TEXT | AUXILIARY_TEXT | LOOKUP_TABLE | FOCUS: receive native candidate messages.
-        self.call(IBUS, path, CONTEXT, 'SetCapabilities', GLib.Variant('(u)', (1 | 2 | 4 | 8,)))
+        caps = (IBus.Capabilite.PREEDIT_TEXT | IBus.Capabilite.AUXILIARY_TEXT | IBus.Capabilite.LOOKUP_TABLE
+                | IBus.Capabilite.FOCUS | IBus.Capabilite.SURROUNDING_TEXT)
+        self.call(IBUS, path, CONTEXT, 'SetCapabilities', GLib.Variant('(u)', (caps,)))
         self.call(IBUS, path, CONTEXT, 'FocusIn')
         self.call(IBUS, IBUS_PATH, IBUS, 'SetGlobalEngine', GLib.Variant('(s)', ('yanliu',)))
         engine = self.call(IBUS, path, CONTEXT, 'GetEngine').get_child_value(0).get_variant()
@@ -336,6 +337,19 @@ def check_protocol(binary, options):
             bus.call(IBUS, path, PROPERTIES, 'Set',
                      GLib.Variant('(ssv)', (CONTEXT, 'ContentType', GLib.Variant('(uu)', (purpose, 0)))))
 
+        # A client need not resend the unchanged document after cancelling preedit.
+        wait(lambda: any(name == 'RequireSurroundingText' for name, _ in signals))
+        text = '今年暑假我们准备去'
+        bus.call(IBUS, path, CONTEXT, 'SetSurroundingText',
+                 GLib.Variant('(vuu)', (ibus_text(text), len(text), len(text))))
+        for _ in range(2):
+            start = len(signals)
+            for char in 'xian':
+                assert key(ord(char))
+            wait(lambda: visible_table(signals[start:]) and candidates(last_table(signals[start:]))[:1] == ['西安'])
+            assert key(IBus.KEY_Escape)
+        bus.call(IBUS, path, CONTEXT, 'Reset')
+
         assert not key(ord('n'), RELEASE), 'release must pass through'
         assert not key(ord('n'), CONTROL), 'Ctrl shortcuts must pass through'
         for char in 'nihao':
@@ -395,6 +409,20 @@ def check_protocol(binary, options):
             wait(lambda: shows_panel(signals[start:], ('', 0, False)))
             assert commits(signals[start:]) == expected, (char, commits(signals[start:]), expected)
             assert not key(ord(' ')), 'punctuation must leave no composition'
+
+        # Page through the extended reading table, commit by digit, then recall the choice.
+        for char in 'da':
+            assert key(ord(char))
+        start = len(signals)
+        assert key(IBus.KEY_Page_Down)
+        wait(lambda: visible_table(signals[start:]) and '龘' in candidates(last_table(signals[start:])))
+        menu = last_table(signals[start:])
+        page, slot = divmod(candidates(menu).index('龘'), menu.get_page_size())
+        for _ in range(page - 1):
+            assert key(IBus.KEY_Page_Down)
+        edit_key(ord('1') + slot, '', 0, ['龘'])
+        assert candidates(compose('da'))[0] == '龘'
+        edit_key(IBus.KEY_Escape, '', 0)
 
         assert compose("NI'HAO").get_candidate(0).get_text() == '你好'
         edit_key(IBus.KEY_Return, '', 0, ["NI'HAO"])
@@ -480,6 +508,7 @@ def check_protocol(binary, options):
         service.terminate()
         assert service.wait(timeout=5) == 0
         rows = learned(learning_file)
+        assert rows[('da', '龘')] == 1
         assert rows[('ni', second_page_first)] == 1, 'retyping, resets and password mode must not learn'
         assert rows[('nihao', '你好')] == 10, 'space, six punctuation and three partial choices learn once each'
         assert rows[("ni'hao", '你好')] == 1, 'a partial choice learns exactly the consumed raw bytes'
@@ -645,7 +674,7 @@ def check_user_dictionary(binary):
     with PrivateBus() as bus:
         dictionaries = bus.directory / 'assets/dictionaries'
         dictionaries.mkdir(parents=True)
-        for name in ('8105.dict.yaml', 'base.dict.yaml', 'ext.dict.yaml'):
+        for name in ('8105.dict.yaml', 'base.dict.yaml', 'ext.dict.yaml', '41448.dict.yaml'):
             (dictionaries / name).write_text('...\n你\tni\t1\n')
         words = bus.directory / 'words.dict.yaml'
         words.write_text('...\n砚流星舟\tyan liu xing zhou\t100\n')
@@ -670,7 +699,7 @@ def check_contextual_learning(binary, model):
         dictionaries = bus.directory / 'assets/dictionaries'
         dictionaries.mkdir(parents=True)
         (dictionaries / '8105.dict.yaml').write_text('...\n现\txian\t1000\n西安\txi an\t100\n')
-        for name in ('base.dict.yaml', 'ext.dict.yaml'):
+        for name in ('base.dict.yaml', 'ext.dict.yaml', '41448.dict.yaml'):
             (dictionaries / name).write_text('...\n')
         config = bus.directory / 'config.json'
         settings = {'data_dir': str(dictionaries.parent), 'model': str(model), 'contextual_learning': True}

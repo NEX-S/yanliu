@@ -25,6 +25,13 @@ attribution and provenance, including THUOCL and Tencent word vectors; these
 notices must travel with the files. The upstream GPL-3.0 license is kept as
 `dictionaries/LICENSE`.
 
+`41448.dict.yaml` is the unchanged Rime Ice extended single-character table.
+Its header credits Unicode Unihan 16.0 (`kMandarin`) and
+[pinyin-data's zdic readings](https://github.com/mozillazg/pinyin-data).
+The filename is historical: this revision has 46,019 readings for 40,423
+distinct characters. The extended table is for explicit browsing, not word
+composition or language-model search.
+
 `ext.dict.local.patch` appends computer, Linux and science headwords that the
 decoder did not return for their full pinyin, each with weight 100 and a reading
 present in `8105.dict.yaml`. The first group came from local Codex, Claude and

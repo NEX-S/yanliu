@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt,
     fs::File,
     io::{self, BufRead, BufReader, Read},
@@ -119,6 +120,7 @@ struct CompletionIndex {
 /// Sorted concatenated-pinyin index. Each lookup uses binary bounds rather than scanning the corpus.
 #[derive(Debug)]
 pub struct Dictionary {
+    browse: HashMap<String, Vec<char>>,
     entries: Vec<Record>,
     strings: String,
     ends: Vec<u16>,
@@ -137,6 +139,7 @@ struct SyllableNode {
 impl Dictionary {
     fn empty() -> Self {
         Self {
+            browse: HashMap::new(),
             entries: Vec::new(),
             strings: String::new(),
             ends: Vec::new(),
@@ -152,16 +155,21 @@ impl Dictionary {
     ) -> Result<Self, DictionaryError> {
         let mut dictionary = Self::empty();
         for name in ["8105.dict.yaml", "base.dict.yaml", "ext.dict.yaml"] {
-            read_file(&path.as_ref().join(name), false, &mut dictionary)?;
+            read_file(&path.as_ref().join(name), Table::Main, &mut dictionary)?;
         }
+        read_file(
+            &path.as_ref().join("41448.dict.yaml"),
+            Table::Browse,
+            &mut dictionary,
+        )?;
         if let Some(path) = user_dictionary {
-            read_file(path, true, &mut dictionary)?;
+            read_file(path, Table::User, &mut dictionary)?;
         }
         dictionary.build_indexes()
     }
     pub fn from_rime_reader(reader: impl BufRead) -> Result<Self, DictionaryError> {
         let mut dictionary = Self::empty();
-        read(reader, false, &mut dictionary)?;
+        read(reader, Table::Main, &mut dictionary)?;
         dictionary.build_indexes()
     }
     pub fn len(&self) -> usize {
@@ -257,6 +265,9 @@ impl Dictionary {
     }
     pub(crate) fn exact(&self, key: &str) -> Rows<'_> {
         self.rows(&self.entries[self.exact_range(key)])
+    }
+    pub(crate) fn browsable(&self, syllable: &str) -> &[char] {
+        self.browse.get(syllable).map_or(&[], Vec::as_slice)
     }
     /// Exact rows for a span starting at the input, plus whether any key has that prefix.
     pub(crate) fn exact_prefix(&self, key: &str) -> (Rows<'_>, bool) {
@@ -371,10 +382,20 @@ impl Dictionary {
     }
 }
 
-/// Reads one table and names its path in any failure.
-fn read_file(path: &Path, user: bool, dictionary: &mut Dictionary) -> Result<(), DictionaryError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Main,
+    User,
+    Browse,
+}
+
+fn read_file(
+    path: &Path,
+    table: Table,
+    dictionary: &mut Dictionary,
+) -> Result<(), DictionaryError> {
     let mut read_path = || {
-        if user {
+        if table == Table::User {
             // Checked before opening, so a FIFO cannot block startup.
             if !std::fs::metadata(path)?.is_file() {
                 return Err(io::Error::new(
@@ -394,9 +415,9 @@ fn read_file(path: &Path, user: bool, dictionary: &mut Dictionary) -> Result<(),
                 )
                 .into());
             }
-            return read(BufReader::new(bytes.as_slice()), true, dictionary);
+            return read(BufReader::new(bytes.as_slice()), table, dictionary);
         }
-        read(BufReader::new(File::open(path)?), false, dictionary)
+        read(BufReader::new(File::open(path)?), table, dictionary)
     };
     read_path().map_err(|cause| DictionaryError::AtPath {
         path: path.to_owned(),
@@ -408,7 +429,7 @@ fn read_file(path: &Path, user: bool, dictionary: &mut Dictionary) -> Result<(),
 /// enter pinyin recall: public tables drop them, while a user table rejects them.
 fn read(
     mut reader: impl BufRead,
-    user: bool,
+    table: Table,
     dictionary: &mut Dictionary,
 ) -> Result<(), DictionaryError> {
     let mut row = String::new();
@@ -438,8 +459,19 @@ fn read(
         let record =
             parse_row(&row, &mut dictionary.strings, &mut dictionary.ends).map_err(invalid)?;
         let entry = record.entry(&dictionary.strings, &dictionary.ends);
-        if entry.text.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-            if user {
+        if table == Table::Browse || entry.text.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            if table == Table::Browse {
+                let mut chars = entry.text.chars();
+                let character = chars.next().unwrap();
+                if entry.ends.len() != 1 || chars.next().is_some() {
+                    return Err(invalid("expected one character and one syllable".into()));
+                }
+                dictionary
+                    .browse
+                    .entry(entry.key.to_owned())
+                    .or_default()
+                    .push(character);
+            } else if table == Table::User {
                 return Err(invalid(
                     "English words are unsupported in user dictionaries".into(),
                 ));
@@ -448,10 +480,10 @@ fn read(
             dictionary.ends.truncate(record.ends.start as usize);
             continue;
         }
-        if user && entry.key.len() > USER_MAX_KEY_BYTES {
+        if table == Table::User && entry.key.len() > USER_MAX_KEY_BYTES {
             return Err(invalid("user pinyin exceeds 128 bytes".into()));
         }
-        if user && count == USER_MAX_ENTRIES {
+        if table == Table::User && count == USER_MAX_ENTRIES {
             return Err(invalid("user dictionary exceeds 10000 entries".into()));
         }
         dictionary
@@ -540,12 +572,20 @@ mod tests {
 
     fn read_table(reader: impl BufRead, user: bool) -> Result<Dictionary, DictionaryError> {
         let mut dictionary = Dictionary::empty();
-        super::read(reader, user, &mut dictionary)?;
+        super::read(
+            reader,
+            if user { Table::User } else { Table::Main },
+            &mut dictionary,
+        )?;
         Ok(dictionary)
     }
     fn read_path(path: &Path, user: bool) -> Result<Dictionary, DictionaryError> {
         let mut dictionary = Dictionary::empty();
-        super::read_file(path, user, &mut dictionary)?;
+        super::read_file(
+            path,
+            if user { Table::User } else { Table::Main },
+            &mut dictionary,
+        )?;
         Ok(dictionary)
     }
 
@@ -659,7 +699,12 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("yanliu-user-dictionary-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
-        for name in ["8105.dict.yaml", "base.dict.yaml", "ext.dict.yaml"] {
+        for name in [
+            "8105.dict.yaml",
+            "base.dict.yaml",
+            "ext.dict.yaml",
+            "41448.dict.yaml",
+        ] {
             std::fs::write(directory.join(name), "...\n你\tni\t1\n").unwrap();
         }
         let user = directory.join("user.dict.yaml");
