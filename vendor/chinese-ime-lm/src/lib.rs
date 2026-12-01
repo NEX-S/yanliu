@@ -823,7 +823,7 @@ pub struct Reranker {
     resume: Vec<(Vec<u32>, Arc<TailRun>)>,
     /// Search seeds live only until ranking or the next search, including neutral-score frames.
     ranked_len: usize,
-    // Only the first beam of the last completed search, under the same effective root.
+    // Opening states of the last completed search, under the same effective root.
     openings: Vec<(String, Arc<Prefix>)>,
 }
 

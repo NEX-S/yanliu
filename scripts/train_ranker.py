@@ -153,7 +153,7 @@ def training_groups(cases, report, vocab, window):
             groups.append({"id": case["id"], "context": case["context"], "texts": texts,
                            "source_indices": indices, "known_mask": known,
                            "composed_leader": candidates[0]["source"] == "Composed",
-                           "penalties": [-score["dictionary"] for score in scores],
+                           "penalties": [-score["dictionary"] - score.get("recency", 0.0) for score in scores],
                            "margin": promotion["margin"],
                            "gold_indices": [i for i, text in enumerate(texts) if text in case["golds"]]})
             if row["rank"] == 1:
@@ -447,8 +447,8 @@ def main():
                          "reduction": "batchmean after selecting effective target positions; denominator is effective tokens",
                          "student_mode": "original train mode and dropout; no additional ordinary text CE"}
                         if args.text_train is not None else None,
-        "ranking_loss": "ordinary rank groups whose actual full source CLI row.rank == 1 use retention_loss; all other ordinary rank groups retain gold-set CE(leader_length_normalized_logp + actual source-model dictionary contribution + actual leader promotion margin); all development cases retained",
-        "retention_loss": "relu(actual promotion margin + max(non-gold adjusted scores) - max(accepted-gold adjusted scores)); adjusted scores keep the original known-mask leader-tied language, dictionary contribution and leader promotion margin. The extra margin is a protection buffer, not an equivalent rewrite of runtime promotion: a nonleader gold against a wrong original leader needs an unadjusted score gap of at least twice the margin. Safely retained groups have zero loss and gradient; accepted golds use their best score, not their summed probability.",
+        "ranking_loss": "ordinary rank groups whose actual full source CLI row.rank == 1 use retention_loss; all other ordinary rank groups retain gold-set CE(leader_length_normalized_logp + actual dictionary and recency contributions + actual leader promotion margin); all development cases retained",
+        "retention_loss": "relu(actual promotion margin + max(non-gold adjusted scores) - max(accepted-gold adjusted scores)); adjusted scores keep the original known-mask leader-tied language, dictionary and recency contributions and leader promotion margin. The extra margin is a protection buffer, not an equivalent rewrite of runtime promotion: a nonleader gold against a wrong original leader needs an unadjusted score gap of at least twice the margin. Safely retained groups have zero loss and gradient; accepted golds use their best score, not their summed probability.",
         "ranking_candidates": "source-model CLI Model::refine scoring.candidates and promotion.scores indices, including bounded neural recall; no Python shortlist or static-score reconstruction",
         "missing_target_loss": "For representable, full-context-fitting golds absent from actual scoring, teacher-force only the gold suffix; negative mean character logp, accepted golds independently equally weighted; supervision is a separate target-only group, never a CLI candidate. Rank and target-only groups are equally weighted in the supervised group mean.",
         "ranking_projection": "full-context Transformer and dropout; vocabulary head and log_softmax only at nonzero candidate mask positions; mean logp per candidate",

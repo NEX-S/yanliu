@@ -328,6 +328,7 @@ impl Learning {
             // A recorded full choice participates as a User candidate on the next ranking.
             let (scores, scale) = crate::model::fuse_scores(
                 candidates,
+                context,
                 prior,
                 &personal,
                 &counts,

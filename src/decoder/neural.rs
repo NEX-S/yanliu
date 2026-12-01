@@ -166,7 +166,8 @@ impl Decoder {
                 .into_iter()
                 .zip(prefixes)
                 .map(|(extension, prefix)| {
-                    if length == 1 {
+                    // A changed pinyin suffix often leaves the first two characters unchanged.
+                    if length <= 2 {
                         openings.push((extension.text.clone(), Arc::clone(&prefix)));
                     }
                     Path {

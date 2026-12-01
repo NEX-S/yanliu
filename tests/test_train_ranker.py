@@ -140,13 +140,14 @@ class TrainingDataTests(unittest.TestCase):
         candidates = [candidate("现", 20.0, "ExactDictionary"), candidate("先", -30.0),
                       candidate("不参与"), candidate("西安", 19.0)]
         row = scored_row("actual", candidates, [0, 3, 1], dictionary=[0.0, -3.5, -0.75])
+        row["scoring"]["promotion"]["scores"][1]["recency"] = 0.5
         row["candidates"] = [candidate("最终首选")]
         groups, statuses = TRAIN.training_groups(cases, {"rows": [row]}, VOCAB, 64)
         self.assertEqual(statuses, {"trainable": 1})
         self.assertEqual(groups, [{"id": "actual", "context": "前文", "texts": ["现", "西安", "先"],
                                   "source_indices": [0, 3, 1], "known_mask": [True] * 3,
                                   "composed_leader": False,
-                                  "penalties": [0.0, 3.5, 0.75], "margin": 0.25, "gold_indices": [1]}])
+                                  "penalties": [0.0, 3.0, 0.75], "margin": 0.25, "gold_indices": [1]}])
 
     def test_training_keeps_unscored_neutral_missing_and_all_gold_cases_in_statuses(self):
         cases = [{"id": str(i), "input": "xian", "context": "前文", "golds": ["西安"]}

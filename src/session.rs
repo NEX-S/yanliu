@@ -653,6 +653,7 @@ mod cache_tests {
                 index,
                 language: -(index as f32 + 1.0),
                 dictionary: 0.0,
+                recency: 0.0,
                 personal: 0.0,
                 count: 0,
                 frequency: 0.0,

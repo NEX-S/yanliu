@@ -18,6 +18,7 @@ pub struct CandidateScore {
     pub index: usize,
     pub language: f32,
     pub dictionary: f32,
+    pub recency: f32,
     pub personal: f32,
     pub count: u32,
     pub frequency: f32,
@@ -202,6 +203,7 @@ impl Model {
         };
         let (scores, prior_scale) = fuse_scores(
             candidates,
+            context,
             &language,
             &personal,
             &counts,
@@ -284,6 +286,7 @@ impl Model {
 
 pub(crate) fn fuse_scores(
     candidates: &[Candidate],
+    context: &str,
     language: &[(usize, f32)],
     personal: &[f32],
     counts: &[u32],
@@ -313,6 +316,15 @@ pub(crate) fn fuse_scores(
         .map(|((&(index, language), &personal), &count)| CandidateScore {
             index,
             language,
+            recency: if language != 0.0
+                && !candidates[index].source.is_correction()
+                && candidates[index].text.chars().nth(1).is_some()
+                && context.contains(&candidates[index].text)
+            {
+                0.5
+            } else {
+                0.0
+            },
             personal,
             count,
             dictionary: if dictionary_prior {
@@ -330,19 +342,20 @@ pub(crate) fn fuse_scores(
     {
         let low = scores
             .iter()
-            .map(|score| score.language + score.dictionary)
+            .map(|score| score.language + score.dictionary + score.recency)
             .fold(f32::INFINITY, f32::min);
         let high = scores
             .iter()
-            .map(|score| score.language + score.dictionary)
+            .map(|score| score.language + score.dictionary + score.recency)
             .fold(f32::NEG_INFINITY, f32::max);
         (high - low).max(1.0)
     } else {
         1.0
     };
     for score in &mut scores {
-        score.total =
-            (score.language + score.dictionary) / prior_scale + score.personal + score.frequency;
+        score.total = (score.language + score.dictionary + score.recency) / prior_scale
+            + score.personal
+            + score.frequency;
     }
     (scores, prior_scale)
 }
@@ -474,6 +487,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_word_breaks_a_close_homophone_tie_in_its_own_context() {
+        let candidates =
+            ["链接", "连接"].map(|text| candidate(text, 7, CandidateSource::ExactDictionary));
+        for (context, winner) in [
+            ("重新建立网络连接后，检查", Some(1)),
+            ("复制网页链接后，检查", None),
+            ("检查", None),
+        ] {
+            let (scores, _) = fuse_scores(
+                &candidates,
+                context,
+                &[(0, -2.0), (1, -2.0)],
+                &[0.0; 2],
+                &[0; 2],
+                &candidates[0].source,
+                candidates[0].score,
+            );
+            assert_eq!(best_promotion(&scores, PROMOTION_MARGIN), winner);
+        }
+    }
+
+    #[test]
     fn scored_order_keeps_the_promotion_margin_and_menu_indices() {
         let scores: Vec<_> = [(0, 0.0), (5, 0.2), (1, 0.1), (4, 0.2), (2, -0.0)]
             .into_iter()
@@ -482,6 +517,7 @@ mod tests {
                 total,
                 language: total,
                 dictionary: 0.0,
+                recency: 0.0,
                 personal: 0.0,
                 count: 0,
                 frequency: 0.0,

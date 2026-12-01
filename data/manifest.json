@@ -86,11 +86,11 @@
       "license": "Apache-2.0",
       "sha256": "826099e3b0b96a8a4d95a9705b9eba024dee17e2f7179fea2f495c0a5a7df1c8",
       "size": 48330,
-      "effective_sha256": "7c3873e3db4f78a0ba7aa4e8ae4bcf50f055f770eaf9984eb6e1f5d28ea86078",
-      "effective_size": 83826,
+      "effective_sha256": "7aae80ee2a0f68c62ca07dee69ce14e445ea23184b27fecc187cf929f60e029a",
+      "effective_size": 83821,
       "local_patch": {
         "path": "vendor/chinese-ime-lm/yanliu.patch",
-        "sha256": "c6462a88bb929cff593d85bcca5d89da8797342f468f19fe01d726f11936de89"
+        "sha256": "e10705d954e9839a95e6c7bcf4187a7772ddf58bc984d246e96a4bc2fc6a5df2"
       }
     },
     {
