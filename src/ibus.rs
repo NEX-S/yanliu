@@ -782,7 +782,16 @@ impl Engine {
     ) -> zbus::fdo::Result<()> {
         Ok(self.clear(&emitter).await?)
     }
-    fn enable(&self) {}
+    async fn enable(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        // IBus 1.5.29 can focus the first client before reading ActiveSurroundingText.
+        if self.chinese && !self.sensitive {
+            Self::require_surrounding_text(&emitter).await?;
+        }
+        Ok(())
+    }
     async fn disable(
         &mut self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
@@ -917,6 +926,8 @@ impl Engine {
     ) -> zbus::Result<()>;
     #[zbus(signal)]
     async fn commit_text(emitter: &SignalEmitter<'_>, text: Value<'_>) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn require_surrounding_text(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 #[cfg(test)]
