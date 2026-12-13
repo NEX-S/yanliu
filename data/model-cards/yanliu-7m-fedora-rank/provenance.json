@@ -1,0 +1,589 @@
+{
+  "format": "yanliu-model-provenance-v5",
+  "name": "yanliu-7m-fedora-rank",
+  "publication": {
+    "release": "models-v5",
+    "role": "optional CPU prerelease; models-v2 4M remains default",
+    "date": "2026-12-14",
+    "user_authorized_public_weight_publication": true,
+    "scope": "Project publication of the selected Fedora Rank weights only. No rights in third-party material are granted. No conversations, private manifests, training text or personal learning records included.",
+    "unified_model_license_declared": false
+  },
+  "model": {
+    "bytes": 7489264,
+    "config": {
+      "context": 64,
+      "dropout": 0.1,
+      "n_embd": 256,
+      "n_head": 4,
+      "n_layer": 6,
+      "vocab": 9506
+    },
+    "file": "sentence-model.safetensors",
+    "original_sha256": "704000dad19f91bc8361fe2cf60382ff2fd105b8540e839fbdad3b91d6ed89d0",
+    "payload_sha256": "f5ab8a3eab0078ab59e6712e52cf6a65def17f976d025a1936f87f5691eb86f7",
+    "sha256": "744904b0851a25ce6f3a82431365e5a8e472397f43792286d456f1a945de6101",
+    "tensor_count": 101,
+    "parameters": 7188992,
+    "quantization": "INT8 symmetric per matrix row except position embeddings, FP32 vectors; no model blending after selection.",
+    "data_classification": "private-derived; local Claude, Codex and Grok assistant prose; no guarantee against memorization",
+    "license": "Mixed source terms; local research use only, no redistribution",
+    "removed_header_fields": [
+      "parent_model_path",
+      "provenance.parent_provenance.inputs_manifest",
+      "provenance.parent_provenance.parent_model.path"
+    ]
+  },
+  "ancestry": {
+    "fedora_cs": {
+      "name": "yanliu-7m-fedora-cs",
+      "sha256": "d8b244f4d9ca90013bc2a4adb4fd9c2df22d313708c91412551d30cfaac1b6ff",
+      "interpolation": 0.75,
+      "training": {
+        "device": "xpu",
+        "precision": "bf16",
+        "batch": 32,
+        "epochs": 1,
+        "lr": 0.000012,
+        "seed": 20261213,
+        "threads": 2
+      }
+    },
+    "wise": {
+      "sha256": "f2e125f4baa19f7746402f89b221ec45bc2f97d1421bfc2af3b129dbedc63567",
+      "method": "https://arxiv.org/pdf/2109.01903",
+      "alpha": 0.75,
+      "base_fp32_sha256": "5ff9d692120464547a879c30c7ce58e7400d19dd80131b09bff0e0afa61b2ca5",
+      "tuned_fp32_sha256": "009933fb5e0a9e988a3c46a932cf1aafc73aab909352d2b36263dad03f23280d"
+    },
+    "context": {
+      "sha256": "568f544a6f36f0f8c2a0b2d7c3e499c32970ed7cb905cda9c3718d320fd58344"
+    },
+    "v4": {
+      "sha256": "64c8b72fac097c22c3858d2e499b1b9020c324d20d774ce756af134085736354",
+      "provenance_sha256": "90f6d80df12ea17b7ccf4af48f88677d2c2ee27d5638f74467c4e052b0131415",
+      "provenance_url": "https://github.com/NEX-S/yanliu/blob/models-v5/data/model-cards/yanliu-7m-v4/provenance.json"
+    }
+  },
+  "training": {
+    "initializer": "Restored the original 75% FP32 blend underlying the parent; re-quantization matched all 101 parent tensor values exactly.",
+    "epochs": 3,
+    "batch": 16,
+    "seed": 20261214,
+    "device": "xpu",
+    "threads": 2,
+    "lr": 0.000005,
+    "precision": "bf16",
+    "text_batch": 8,
+    "runtime": {
+      "device": "xpu",
+      "precision": "bf16",
+      "attention_backend": "math",
+      "name": "Intel(R) Arc(TM) B390 GPU",
+      "parameter_dtype": "float32",
+      "deterministic_algorithms": false
+    },
+    "groups": {
+      "n": 13013,
+      "trainable": 12452,
+      "rank_groups": 11768,
+      "retention_groups": 9271,
+      "rank_ce_groups": 2497,
+      "target_only_groups": 684
+    },
+    "selected_epoch": 2,
+    "selection": "Dev only: epoch 2 highest group-mean top1; require all three main categories top1 and top5 above initial legacy, no loss in the 70 regression words top1, verify full consumption and report any recall losses. Fixed before fresh/tech/daily. No tuning on these results.",
+    "system_learning_used": false
+  },
+  "data": {
+    "supervision": "Historical training partitions: synthetic contrasts, NaturalConv, educational and COIG-CQIA cases, plus samples and teacher KL from the Fedora CS mix.",
+    "ranking_rows_by_category": {
+      "manual-short": 1400,
+      "contrast": 2513,
+      "manual-mid": 1400,
+      "dialogue-mid": 600,
+      "manual-bare": 900,
+      "sentence": 1800,
+      "context": 1200,
+      "conversation-bare": 1800,
+      "conversation-mid": 800,
+      "dialogue-short": 600
+    },
+    "sha256": {
+      "train": "6728ca6095445e1c8fe5590180a574f1b431eebec3212298ed618dd4ff26e4ef",
+      "dev": "a2dcd8a83627e38d2e40623c67c14bfad7f72e626401f6dd9f79b0d04d221025",
+      "text_train": "87ffb4b41ccc8f8e5dff1e6a3ba3213405bfa8becf02d412e3b4c09cd690bde5"
+    },
+    "annotation_sha256": "f6b1c09abb5e57deca11001a0e8c82e19cbff64a606b29eddcd3ac3214d04927",
+    "fedora_cs_selected_characters": {
+      "debian-reference": 23109,
+      "commands": 177939,
+      "cped": 799959,
+      "docker": 114525,
+      "gnome-help": 63177,
+      "kubernetes": 209196,
+      "lccc": 2499994,
+      "libreoffice-help": 149894,
+      "linux-doc": 140131,
+      "local-claude": 328355,
+      "local-codex": 999914,
+      "local-grok": 423430,
+      "man": 499886,
+      "naturalconv": 1499736,
+      "oi": 238157,
+      "progit": 177153,
+      "synthetic-daily": 483290,
+      "synthetic-office": 349997,
+      "synthetic-science": 249990,
+      "synthetic-software": 1499986,
+      "vue": 111056,
+      "xlsum": 599888
+    },
+    "fedora_cs_public_sources": {
+      "gnome-help": {
+        "title": "gnome-help",
+        "url": "https://mirrors.ustc.edu.cn/debian/pool/main/g/gnome-user-docs/gnome-user-docs_48.2-1_all.deb",
+        "sha256": "94202c324aa65e87820ed0cec8872c1bbe81cfd6f238b8d62ce55a79d8cb6b82",
+        "package_copyright": "usr/share/doc/gnome-user-docs/copyright",
+        "license": "CC-BY-SA-3.0"
+      },
+      "debian-reference": {
+        "title": "debian-reference",
+        "url": "https://mirrors.ustc.edu.cn/debian/pool/main/d/debian-reference/debian-reference-zh-cn_2.127_all.deb",
+        "sha256": "f47fb957b559c9b693a2ce70005b3d597baa03d703a2e98da511a4fe95b3e0fb",
+        "package_copyright": "usr/share/doc/debian-reference-zh-cn/copyright",
+        "license": "GPL-2.0-or-later"
+      },
+      "linux-doc": {
+        "title": "linux-doc",
+        "url": "https://mirrors.ustc.edu.cn/debian/pool/main/l/linux/linux-doc-6.12_6.12.117-1_all.deb",
+        "sha256": "846691055c0a2b13d99bbc0ceace268c050c892e67ceb5d5ad0dc914e2f04acd",
+        "package_copyright": "usr/share/doc/linux-doc-6.12/copyright",
+        "license": "GPL-2.0-only"
+      },
+      "libreoffice-help": {
+        "title": "libreoffice-help",
+        "url": "https://mirrors.ustc.edu.cn/debian/pool/main/libr/libreoffice/libreoffice-help-zh-cn_25.2.3-2+deb13u9_all.deb",
+        "sha256": "501e4812dc533b57c619a992d382be6f23d481973bb7e6c1b9ed5c330a27a63b",
+        "package_copyright": "usr/share/doc/libreoffice-help-zh-cn/copyright",
+        "license": "MPL-2.0"
+      },
+      "man": {
+        "title": "Debian 简体中文 man 手册",
+        "version": "1.6.4.5-1",
+        "url": "https://deb.debian.org/debian/pool/main/m/manpages-zh/manpages-zh_1.6.4.5-1_all.deb",
+        "bytes": 4980864,
+        "sha256": "4c629a7895502133f10c3a3cf7fcedf6447b50fe1338588c06d0e1d83681982e",
+        "license": "Package default GFDL-1.2+; exceptions per page. The full debian/copyright is in raw/manpages-copyright and in the package."
+      },
+      "commands": {
+        "title": "Linux 命令大全",
+        "version": "1.22.0",
+        "url": "https://registry.npmjs.org/linux-command/-/linux-command-1.22.0.tgz",
+        "bytes": 678744,
+        "sha256": "93405b01341e1fd476e113bdb36b3485af5298f3303f628a179e0192347e990e",
+        "license": "MIT; see package/LICENSE inside the npm archive. Third-party notices, if any, remain in the original."
+      },
+      "docker": {
+        "title": "Docker 从入门到实践",
+        "version": "fa7738760931e6b5835b139373d8aa965bdc9523",
+        "url": "https://github.com/yeasy/docker_practice/tree/fa7738760931e6b5835b139373d8aa965bdc9523",
+        "inventory": "docker-http.json",
+        "inventory_sha256": "c920eb3a8bb074a53dafdebfaab2602d72b1b97f6b5101f3f84b260477134cdc",
+        "license": "Book: CC BY-NC-SA 4.0 per raw/docker/README.md."
+      },
+      "kubernetes": {
+        "title": "Kubernetes 中文概念文档",
+        "version": "06dc49163e1fd72c66416f44e6a09379da85071c",
+        "url": "https://github.com/kubernetes/website/tree/06dc49163e1fd72c66416f44e6a09379da85071c",
+        "inventory": "kubernetes-http.json",
+        "inventory_sha256": "992517c9220214f6518b6c96ee19d0e9b36661893f879ee1b245d54c453cf833",
+        "license": "Documentation CC BY 4.0, see raw/kube-license. HTML pages are website snapshots with per-page revision links, not pinned to the Markdown commit."
+      },
+      "oi": {
+        "title": "OI Wiki 算法和数据结构",
+        "version": "e46d3cb05fa86a700da7b3025402153402c9efca",
+        "url": "https://github.com/OI-wiki/OI-wiki/tree/e46d3cb05fa86a700da7b3025402153402c9efca",
+        "inventory": "oi-http.json",
+        "inventory_sha256": "16cab0d85fd6d800958e2e0194c8aa49dd91fddd6ed31ac5893860233b39d2a6",
+        "license": "Prose CC BY-SA 4.0 plus The Star And Thank Author License unless otherwise noted; see raw/oi-readme.md. Code examples excluded."
+      },
+      "xlsum": {
+        "title": "XL-Sum / BBC 简体中文",
+        "url": "https://huggingface.co/datasets/csebuetnlp/xlsum/blob/30fece425f9a3866e04321773ca7a80056d55ca6/data/chinese_simplified_XLSum_v2.0.tar.bz2",
+        "sha256": "eaa26651ca379a6f689cecd459eede68c3a67b0de64ce9e9bea62889c252fb2e",
+        "license": "CC BY-NC-SA 4.0; dataset card limits use to non-commercial research, original holders retain rights."
+      },
+      "vue": {
+        "title": "Vue.js 官方中文文档",
+        "url": "https://github.com/vuejs-translations/docs-zh-cn/tree/66f63d2139f20c251eeeec90a13d646c0ee099b0",
+        "sha256": "32c8f349bd2c72ffcacd6c44267354e3417484c9a5b2230fe67f09048b833fca",
+        "license": "CC BY 4.0 for text (images excluded)."
+      },
+      "progit": {
+        "title": "Pro Git 中文翻译",
+        "url": "https://github.com/progit/progit2-zh/tree/09db867f3ff66ffc16484d202c7a7546ef69183a",
+        "sha256": "f9d781142ad94c75394dba8b8c93d9c395121242013ed599ec736aa2a9f019e9",
+        "license": "CC BY-NC-SA 3.0."
+      }
+    },
+    "inherited_public_sources": [
+      {
+        "source": "naturalconv",
+        "repository": {
+          "platform": "huggingface",
+          "id": "xywang1/NaturalConv",
+          "url": "https://huggingface.co/datasets/xywang1/NaturalConv"
+        },
+        "revision": "adb38574e8014ada1d8404247167582e76b22d05",
+        "declared_license": "not declared in dataset card; retain original source",
+        "data_card": "https://huggingface.co/datasets/xywang1/NaturalConv/tree/adb38574e8014ada1d8404247167582e76b22d05",
+        "citation": "Wang et al. (2021), NaturalConv: A Chinese Dialogue Dataset Towards Multi-turn Topic-driven Conversation; https://arxiv.org/abs/2103.02548",
+        "files": [
+          {
+            "filename": "naturalconv-dialog.json",
+            "url": "https://huggingface.co/datasets/xywang1/NaturalConv/resolve/adb38574e8014ada1d8404247167582e76b22d05/dialog_release.json",
+            "bytes": 51726524,
+            "sha256": "0aed101b0f295f87da8d27c3fb4eb62955488b7116c9a9c63c929f65656c195a"
+          }
+        ],
+        "license_url": "https://huggingface.co/datasets/xywang1/NaturalConv/blob/adb38574e8014ada1d8404247167582e76b22d05/LICENSE",
+        "license_sha256": "b51724699c7602950328471609ef586995eb7ecb870a93bc45eea79cd1a9946e",
+        "conditions": "Section 3 limits uses to personal/non-commercial research, development, testing and specified academic/event uses; section 4 restricts dataset and derivative-work distribution and other uses. The old cache's no-license-in-card wording is incomplete."
+      },
+      {
+        "source": "cped",
+        "repository": {
+          "platform": "github",
+          "id": "scutcyr/CPED",
+          "url": "https://github.com/scutcyr/CPED"
+        },
+        "revision": "1e4b81c28a123f22387e06664f37e5dc9322380f",
+        "declared_license": "Apache-2.0 repository license; original TV dialogue source retained",
+        "data_card": "https://github.com/scutcyr/CPED/tree/1e4b81c28a123f22387e06664f37e5dc9322380f",
+        "citation": "Chen et al. (2022), CPED: A Large-Scale Chinese Personalized and Emotional Dialogue Dataset for Conversational AI; text only, no speaker or visual annotations",
+        "license_url": "https://raw.githubusercontent.com/scutcyr/CPED/1e4b81c28a123f22387e06664f37e5dc9322380f/LICENSE",
+        "files": [
+          {
+            "filename": "cped-train.csv",
+            "url": "https://raw.githubusercontent.com/scutcyr/CPED/1e4b81c28a123f22387e06664f37e5dc9322380f/data/CPED/train_split.csv",
+            "bytes": 13993864,
+            "sha256": "7bce6a11f0bf0ac353d28e96f6cfa03ff5e83b95810647abb55d18ff7299e487"
+          },
+          {
+            "filename": "cped-valid.csv",
+            "url": "https://raw.githubusercontent.com/scutcyr/CPED/1e4b81c28a123f22387e06664f37e5dc9322380f/data/CPED/valid_split.csv",
+            "bytes": 1672923,
+            "sha256": "f434a04d21640bb38c849f3e9598c2b7b2fbdb49be6a7365b2ae016019bd389b"
+          },
+          {
+            "filename": "cped-test.csv",
+            "url": "https://raw.githubusercontent.com/scutcyr/CPED/1e4b81c28a123f22387e06664f37e5dc9322380f/data/CPED/test_split.csv",
+            "bytes": 4137142,
+            "sha256": "a4bcde678438ba1f95224d8e772e40f1f1df7c72f348796b3fafd421c2443a53"
+          }
+        ]
+      },
+      {
+        "source": "lccc",
+        "repository": {
+          "platform": "huggingface",
+          "id": "thu-coai/lccc",
+          "url": "https://huggingface.co/datasets/thu-coai/lccc"
+        },
+        "revision": "81d998c10513b24cd560be3448d693e80d753fdc",
+        "declared_license": "MIT",
+        "data_card": "https://huggingface.co/datasets/thu-coai/lccc/raw/9022ba27075f75c2f59d57d7fa5f42e8d1151aec/README.md",
+        "citation": "Wang, Yida et al. (2020), A Large-Scale Chinese Short-Text Conversation Dataset, NLPCC; https://arxiv.org/abs/2008.03946",
+        "files": [
+          {
+            "filename": "lccc-train-00000.parquet",
+            "url": "https://huggingface.co/datasets/thu-coai/lccc/resolve/81d998c10513b24cd560be3448d693e80d753fdc/base/lccc-train-00000-of-00002.parquet",
+            "bytes": 339463404,
+            "sha256": "1e8bbfff077ec1a7c74672d156f93b1d443ed8f240383ac3a317eb2afa6a5e5f"
+          }
+        ]
+      },
+      {
+        "source": "wiki",
+        "repository": {
+          "platform": "huggingface",
+          "id": "wikimedia/wikipedia",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia"
+        },
+        "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+        "declared_license": "CC-BY-SA-3.0 and GFDL (version not specified in card)",
+        "data_card": "https://huggingface.co/datasets/wikimedia/wikipedia/raw/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/README.md",
+        "citation": "Wikimedia Wikipedia 2023-11-01 Chinese dump; original article id/url/title retained in raw Parquet",
+        "files": [
+          {
+            "filename": "wiki-train-00000.parquet",
+            "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.zh/train-00000-of-00006.parquet",
+            "bytes": 587109027,
+            "sha256": "853ddf4a138c792ad7386d6de831788f96326c03e1e3349f7a315498392e8b56"
+          },
+          {
+            "filename": "wiki-train-00002.parquet",
+            "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.zh/train-00002-of-00006.parquet",
+            "bytes": 126796358,
+            "sha256": "ec8f6c0dd1418b8fcd454278fb4f2bc7cd0ce8312f29c80b672533942601338f"
+          }
+        ]
+      },
+      {
+        "source": "cqia",
+        "repository": {
+          "platform": "huggingface",
+          "id": "m-a-p/COIG-CQIA",
+          "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA"
+        },
+        "revision": "8b55868c6168adf86c30e7ca0f782cca1c514297",
+        "declared_license": "More Information Needed; no unified license declared; per-row copyright retained in raw JSONL",
+        "data_card": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/raw/8b55868c6168adf86c30e7ca0f782cca1c514297/README.md",
+        "citation": "Bai, Yuelin et al. (2024), COIG-CQIA: Quality is All You Need for Chinese Instruction Fine-tuning; https://arxiv.org/abs/2403.18058",
+        "files": [
+          {
+            "filename": "cqia-zhihu9.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/zhihu/zhihu_score9.0-10_clean_v10.jsonl",
+            "bytes": 7364243,
+            "sha256": "3263b3c24c94bdb6ad3b9b547594aa1b5c4d3786fa456780c893af28ca86ab20"
+          },
+          {
+            "filename": "cqia-zhihu85.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/zhihu/zhihu_score8.5-9.0_clean_v4.jsonl",
+            "bytes": 3346303,
+            "sha256": "86e277a63251c019a11360274e76c0d0b0e76b5b2559d7d7fb1a5273e6b4ffa4"
+          },
+          {
+            "filename": "cqia-zhihu8.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/zhihu/zhihu_score8.0-8.5_clean_v3.jsonl",
+            "bytes": 3236988,
+            "sha256": "2dd9954e8ad41eee9b0c0823938f299472779b0757234a237c56f83d1fac6a86"
+          },
+          {
+            "filename": "cqia-wikihow.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/wikihow/wikihow.jsonl",
+            "bytes": 11519024,
+            "sha256": "ec172b8616c589bc28b5be5c77ae4b0659e401184848127517bc8352497d57ca"
+          },
+          {
+            "filename": "cqia-zgbk.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/wiki/zgbk.jsonl",
+            "bytes": 5653878,
+            "sha256": "d1e3dac5eeb90541dbe39a20629eb2e5f7315f19796da7bba308b92e905591ed"
+          },
+          {
+            "filename": "cqia-book-introduce.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/douban/book_introduce.jsonl",
+            "bytes": 718502,
+            "sha256": "3fb7401db5a8d21423ce8befabfd22ed67e9d43d73d88504f20fe471bf463e0b"
+          },
+          {
+            "filename": "cqia-book-reviews.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/douban/book_reviews.jsonl",
+            "bytes": 464357,
+            "sha256": "c72d6b7c88f233846aeda9576dc0c1a9d7cc1e0b5e4e5626e7fa4408c7352648"
+          },
+          {
+            "filename": "cqia-movie-reviews.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/douban/movie_reviews.jsonl",
+            "bytes": 918882,
+            "sha256": "60ba054a3973e9301316efaa1525b27202e5dc8ef5c6878acc9813c067c13336"
+          },
+          {
+            "filename": "cqia-tv-reviews.jsonl",
+            "url": "https://huggingface.co/datasets/m-a-p/COIG-CQIA/resolve/8b55868c6168adf86c30e7ca0f782cca1c514297/douban/tv_reviews.jsonl",
+            "bytes": 686151,
+            "sha256": "db5cb354a8db1447d54ce2878b5b114e52b3fd02707e4b1c622d4dad6f52bc57"
+          }
+        ]
+      },
+      {
+        "source": "tnews",
+        "repository": {
+          "platform": "huggingface",
+          "id": "clue/clue",
+          "url": "https://huggingface.co/datasets/clue/clue"
+        },
+        "revision": "28178267a609dd08bdc703dd6c931dfc2c2f4431",
+        "declared_license": "unknown",
+        "data_card": "https://huggingface.co/datasets/clue/clue/raw/28178267a609dd08bdc703dd6c931dfc2c2f4431/README.md",
+        "citation": "Xu, Liang et al. (2020), CLUE: A Chinese Language Understanding Evaluation Benchmark; https://arxiv.org/abs/2004.05986",
+        "files": [
+          {
+            "filename": "tnews-train.parquet",
+            "url": "https://huggingface.co/datasets/clue/clue/resolve/28178267a609dd08bdc703dd6c931dfc2c2f4431/tnews/train-00000-of-00001.parquet",
+            "bytes": 3399930,
+            "sha256": "57ad8b1a5a6a4120a283468f5a828a2702b742139a1878e1edcd7b8b59eec5de"
+          }
+        ]
+      },
+      {
+        "source": "edu",
+        "attribution": "OpenCSG / Fineweb-Edu-Chinese contributors",
+        "revision": "a5b574efa48beb3a8f6887ef0b093becf004328b",
+        "data_card": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/blob/a5b574efa48beb3a8f6887ef0b093becf004328b/README.md",
+        "declared_license": "Card metadata: apache-2.0. Body additionally requires OpenCSG Community License and permission for commercial use; both retained.",
+        "files": [
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000000.parquet",
+            "bytes": 8743753,
+            "sha256": "c6662fb9188c96b2a1430e187ff446e933b15129e631932a6f8b04c06737169e"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000001.parquet",
+            "bytes": 9236198,
+            "sha256": "81289f52fe1572f03e60a725e70c4837c4812c691b91ab9d363a9e082159ef87"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000002.parquet",
+            "bytes": 8777512,
+            "sha256": "5880753a8d3f40cd79a5763c40f8a81b4dcd0a0ca20ae03a5215192f797c86a3"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000003.parquet",
+            "bytes": 9415296,
+            "sha256": "41c75dd2b6f5fbb0e94569a6434d8af770d7a547b82c6e4360f1f32786fde8c8"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000004.parquet",
+            "bytes": 9509326,
+            "sha256": "afebd126518aaf942aa32f8ea57af264fce63381c25e3ed5e0166540ca4667f0"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000005.parquet",
+            "bytes": 8950747,
+            "sha256": "31ca0a838c17771b7185b91635396d57fe80ab3c3c6c41515e1859082f4cc6b0"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000006.parquet",
+            "bytes": 9448321,
+            "sha256": "9a1c17bd0f88ef19a50872068c532266c4bf5b4ebbba3f35488232b30cc282dc"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000007.parquet",
+            "bytes": 9098517,
+            "sha256": "0f549d19c17eff698a74c36db0792d92ea17c76cad9e8f261608392b3831237f"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000008.parquet",
+            "bytes": 9033068,
+            "sha256": "888825e9e9519b207ac9b2d248fd74256be260dc6a6e13fcca959d1f4615217a"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000009.parquet",
+            "bytes": 9417505,
+            "sha256": "4c639bec07bc3fc477be87756aa4ce8ed1b99feb1638bed177262770c3b8c903"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000010.parquet",
+            "bytes": 9077860,
+            "sha256": "340c2aea131d3bd0d32f7909a4f7bc545aae29542096fb199a533fabe5008044"
+          },
+          {
+            "url": "https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1/resolve/a5b574efa48beb3a8f6887ef0b093becf004328b/4_5/000011.parquet",
+            "bytes": 9083001,
+            "sha256": "827f14d33463e2b0400245536b91076f6f5ec047da1c9007b6535d48e049783a"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "path": "yanliu evaluate, Session, one letter at a time; final frame, full consumption excluding completions; missing targets count against all metrics",
+    "code_commit": "00d9af0ecbcd614e85657426b8c177c9df4398e9",
+    "counts": {
+      "dev": {
+        "n": 2817,
+        "previous_code_fedora_cs": {
+          "top1": 2215,
+          "top5": 2647,
+          "recall": 2730
+        },
+        "current_code_fedora_cs": {
+          "top1": 2253,
+          "top5": 2659,
+          "recall": 2731
+        },
+        "current_code_fedora_rank": {
+          "top1": 2260,
+          "top5": 2661,
+          "recall": 2729
+        }
+      },
+      "fresh": {
+        "n": 1581,
+        "previous_code_fedora_cs": {
+          "top1": 1167,
+          "top5": 1415,
+          "recall": 1483
+        },
+        "current_code_fedora_cs": {
+          "top1": 1178,
+          "top5": 1429,
+          "recall": 1482
+        },
+        "current_code_fedora_rank": {
+          "top1": 1186,
+          "top5": 1431,
+          "recall": 1486
+        }
+      },
+      "tech": {
+        "n": 1500,
+        "previous_code_fedora_cs": {
+          "top1": 1294,
+          "top5": 1460,
+          "recall": 1478
+        },
+        "current_code_fedora_cs": {
+          "top1": 1313,
+          "top5": 1466,
+          "recall": 1478
+        },
+        "current_code_fedora_rank": {
+          "top1": 1324,
+          "top5": 1466,
+          "recall": 1477
+        }
+      },
+      "daily": {
+        "n": 2000,
+        "previous_code_fedora_cs": {
+          "top1": 1459,
+          "top5": 1758,
+          "recall": 1850
+        },
+        "current_code_fedora_cs": {
+          "top1": 1490,
+          "top5": 1789,
+          "recall": 1853
+        },
+        "current_code_fedora_rank": {
+          "top1": 1500,
+          "top5": 1784,
+          "recall": 1852
+        }
+      }
+    },
+    "limits": "Automatic pinyin. Development guided choices. The Linux 101, Hello Algo and HowToCook sample is a new holdout for this iteration only, not evidence of absence from earlier pretraining. Other panels are regressions."
+  },
+  "evidence_sha256": {
+    "recipe.json": "6a8948656b938b9d8c71f4688586984a278ef742a9d8898e7dda8b4703545997",
+    "training.json": "1945f40b32902509e6112f95726cd5b46b17e7b54a5cadd3791297f8013992ce",
+    "development.json": "bc1095784c85a6596e59331d1b57e7925faa0c5066e553cef0d613e852a0d925",
+    "selection.json": "0d009a5c26b7c0fa4879a3b806009b9bebc089320690a683d944a1209cdca78f",
+    "epoch02-f32.safetensors": "a007aaeba8c7542e1e45b2d153f23d14c939bfc8e707dc8011231707f9006327",
+    "41448.dict.yaml": "39102601365554433396fa64947010f5a15e7a2c27d22f6cce4d80775919e7bc",
+    "8105.dict.yaml": "398eb4c826cb3cfa4a2fc7d8d07bd3f2a76d2d07133c4a96ee79b90d22355916",
+    "base.dict.yaml": "0418d5103d8e40c8fff4b686a873ad03e9836cd0419ecae0b7e1e2526312dba0",
+    "ext.dict.yaml": "7d2fd8886c099119c651a9306c2f61f07a8967e4f785587b84da45affdd71a54",
+    "yanliu": "e61cb64be352e74c3d5d7d45330aa71fb261a4b851e915e7b3555d9ba8bd7de4",
+    "epoch02-int8.safetensors": "704000dad19f91bc8361fe2cf60382ff2fd105b8540e839fbdad3b91d6ed89d0"
+  },
+  "documentation_sha256": {
+    "README.md": "c7b3a4cc3a386c2d3730a86bc7f17737eac2613bd8ed160929d29bcfbc13eb81",
+    "LICENSE": "41c3e046f7f0fa7d5bb51039e0261cf6a9087efe44e7a9bfb1d49d9b62fd2488",
+    "NOTICE": "523768e6b0c911bf6f3ae2bd26b112ad24d4d451346317dd7d627ca563305d57"
+  }
+}

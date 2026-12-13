@@ -49,6 +49,17 @@ integration fixtures are omitted. Local changes to `src/lib.rs` are kept in
 `yanliu.patch`. The GPL-3.0 license of the main upstream repository is distinct
 from the Apache-2.0 license granted to `reference/`.
 
+## v5 Fedora Rank 7M model
+
+The optional [7M Fedora Rank model](model-cards/yanliu-7m-fedora-rank/README.md)
+continues the v4 lineage with additional technical manuals, synthetic cases
+and private assistant text. The owner authorized this project to publish only
+the selected weights, not conversations or training data. Personal local
+non-commercial research only; no redistribution or commercial license is
+granted. See the [source notices](model-cards/yanliu-7m-fedora-rank/NOTICE)
+and [provenance](model-cards/yanliu-7m-fedora-rank/provenance.json) for
+attribution, hashes and source-specific restrictions.
+
 ## v4 continued 4M / 7M models
 
 The optional `models-v4` release provides continued 4M and 7M weights. Their

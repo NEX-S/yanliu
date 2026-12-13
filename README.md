@@ -95,16 +95,22 @@ target/release/yanliu --model data/models/sentence-model.safetensors \
 
 ## 模型
 
-**本机可选：7M Fedora Rank。** 在 Fedora CS 上用实际候选继续训练，仍只加载一份 7.49 MB 的 INT8 权重。模型含私有数据衍生参数，仅供本机个人使用，不随仓库分发，也不替换默认 4M。
+**可选模型：[7M Fedora Rank](data/model-cards/yanliu-7m-fedora-rank/README.md)。** 在 Fedora CS 上用实际候选继续训练，仍只加载一份 7.49 MB 的 INT8 权重。仅供个人本机非商业研究，不替换默认 4M。模型含本地助手回复衍生参数，获授权发布的是选定权重，不包括对话或训练正文，不授予再分发或商业使用许可。
 
 相对上一版代码和 Fedora CS，在本轮新留出的 1,581 条自动注音案例中，首选从 1,167 增至 1,186，前五从 1,415 增至 1,431。使用相同的默认 4M 权重，首选从 1,107 增至 1,110，前五从 1,366 增至 1,386。各来源表现不一，不能据此推算日常输入准确率。
 
 同机四轮逐键回放，默认 4M 的 Session P95 从 13.65 降至 4.98 ms，7M 从 18.64 降至 7.03 ms。包含模型评分，不含 IBus 或桌面绘制。见[逐键性能与候选质量](docs/DEVELOPMENT.md#逐键性能与候选质量)。
 
-已有本机权重时，可先在终端试用。升级前正常退出砚流服务；首次安装去掉 `--upgrade`，回退见[安装说明](packaging/README.md)。
+从 [models-v5 预发布页](https://github.com/NEX-S/yanliu/releases/tag/models-v5) 下载 `yanliu-7m-fedora-rank.tar.gz` 和 `SHA256SUMS` 到同一空目录，在该目录校验并解包：
 
 ```sh
-model="$PWD/data/models/yanliu-7m-fedora-rank"
+sha256sum -c SHA256SUMS && tar -xzf yanliu-7m-fedora-rank.tar.gz
+```
+
+回到仓库根目录，将 `model` 设为刚解包的目录。可先用上方构建的 CLI 试用。升级前正常退出砚流服务；首次安装去掉 `--upgrade`，回退见[安装说明](packaging/README.md)。
+
+```sh
+model=/absolute/path/to/yanliu-7m-fedora-rank
 target/release/yanliu --model "$model/sentence-model.safetensors" decode shujujiegou --context 算法与
 YANLIU_MODEL_DIR="$model" ./packaging/install-local.sh --upgrade
 ```
@@ -117,9 +123,9 @@ YANLIU_MODEL_DIR="$model" ./packaging/install-local.sh --upgrade
 
 默认下载仍是 `models-v2` 的 4M 权重，实际 448 万参数，INT8 文件约 4.73 MB。日常运行只用本机 CPU，不调用远端大模型；已有 CPU 安装升级保留已安装模型。
 
-`models-v4` 提供新一批可选 4M / 7M 权重。两者从各自真实 FP32 父模型继续预训练 1 亿个有效目标；随后三轮排序训练没有提高 INT8 选模指标，均保留排序 epoch 0。后续小模型工作以 4M / 7M 为主，25M 保留为历史版本。
+`models-v4` 提供较早的可选 4M / 7M 权重。两者从各自真实 FP32 父模型继续预训练 1 亿个有效目标；随后三轮排序训练没有提高 INT8 选模指标，均保留排序 epoch 0。后续小模型工作以 4M / 7M 为主，25M 保留为历史版本。
 
-- **7M v4：优先尝试的可选版本。** 实际 719 万参数，INT8 约 7.49 MB。同路径已观测 2,000 条句子首选由历史 7M 的 1,443 升为 1,462，本轮 583 条留出由 434 升为 453；24 条语境首选则由 22 降为 21。详见 [7M v4 模型卡](data/model-cards/yanliu-7m-v4/README.md)。
+- **7M v4：通用版本。** 实际 719 万参数，INT8 约 7.49 MB。同路径已观测 2,000 条句子首选由历史 7M 的 1,443 升为 1,462，本轮 583 条留出由 434 升为 453；24 条语境首选则由 22 降为 21。详见 [7M v4 模型卡](data/model-cards/yanliu-7m-v4/README.md)。
 - **4M v4：较低 CPU 代价的可选版本。** 同路径开发部分首选由历史 4M 的 1,365/1,609 升为 1,405/1,609，本轮留出由 433/583 升为 437/583；已观测句子首选由 1,431/2,000 降为 1,418/2,000。详见 [4M v4 模型卡](data/model-cards/yanliu-4m-v4/README.md)。
 - **历史版本。** 默认 [4M v2](data/model-cards/yanliu-4m-v2/README.md)、可选修复版 [4M v3](data/model-cards/yanliu-4m-v3/README.md)及 [25M v2](data/model-cards/yanliu-25m-v2/README.md)保留各自来源与历史结果；[最初的 25M](data/model-cards/yanliu-25m-v1/README.md)也可查阅。
 

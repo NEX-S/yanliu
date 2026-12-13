@@ -1,5 +1,7 @@
 # 模型版本与来源复核
 
+2026-12-14：[models-v5](https://github.com/NEX-S/yanliu/releases/tag/models-v5) 提供可选的 [7M Fedora Rank](yanliu-7m-fedora-rank/README.md)。本次授权仅限项目发布选定权重，不包括 Fedora CS 权重、对话、训练正文和私有清单。发布副本去除元数据中的本机路径，保留全部张量和私有来源标记。仅供个人本机非商业研究，不授予再分发或商业使用许可，不替代下述第三方来源条件。默认下载仍为 v2 的 4M。
+
 2026-11-07 发布补充：本轮 4M / 7M 续训权重通过 [models-v4](https://github.com/NEX-S/yanliu/releases/tag/models-v4) 提供，来源、哈希和完整口径见 [4M v4](yanliu-4m-v4/README.md) 与 [7M v4](yanliu-7m-v4/README.md) 模型卡。本轮包含经用户授权使用的本地 Claude / Codex / Grok 助手文本，用户已授权公开权重；原始对话与训练正文不发布。模型保留私有来源标记，不声明统一模型许可或无记忆保证。公共默认下载仍为 v2。以下 2026-10-25 的安装状态与评测记录按历史日期理解。
 
 复核日期：2026-10-25。这里补充历史发布记录中缺失的来源条件，并区分公开默认权重、历史修复阶段和当前本机选定权重。固定发布包和 provenance 保留原字节，新增说明不替来源授予权利。
