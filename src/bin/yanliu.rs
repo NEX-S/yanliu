@@ -1,5 +1,10 @@
 use clap::{Parser, Subcommand};
-use std::{error::Error, path::PathBuf, sync::Arc};
+use std::{
+    error::Error,
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 use yanliu::{Decoder, Dictionary, Session, model::Model};
 #[path = "yanliu/evaluate.rs"]
 mod evaluate;
@@ -102,16 +107,19 @@ fn main() -> Result<()> {
                     session.apply_candidates(snapshot.revision, snapshot.candidates, &promotion);
             }
             session.browse();
+            let mut output = BufWriter::new(io::stdout().lock());
             for (i, c) in session.candidates().iter().enumerate() {
-                println!(
+                writeln!(
+                    output,
                     "{}\t{}\tconsumed={}\t{:?}\t{:.4}",
                     i + 1,
                     c.text,
                     c.consumed,
                     c.source,
                     c.score
-                );
+                )?;
             }
+            output.flush()?;
         }
         Command::Evaluate { data, output } => {
             let (decoder, model) = assets()?;

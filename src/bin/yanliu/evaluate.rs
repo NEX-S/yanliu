@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use yanliu::{Candidate, CandidateSource, Decoder, Session, model::Model};
+use yanliu::{Candidate, Decoder, Session, model::Model};
 
 #[derive(Deserialize)]
 struct Case {
@@ -69,9 +69,7 @@ fn rank(session: &Session, golds: &[String]) -> Option<usize> {
         .candidates()
         .iter()
         .position(|candidate| {
-            golds.contains(&candidate.text)
-                && candidate.consumed == session.input().len()
-                && candidate.source != CandidateSource::Completion
+            candidate.converts(session.input()) && golds.contains(&candidate.text)
         })
         .map(|index| index + 1)
 }

@@ -95,6 +95,24 @@ target/release/yanliu --model data/models/sentence-model.safetensors \
 
 ## 模型
 
+**本机可选：7M Fedora Rank。** 在 Fedora CS 上用实际候选继续训练，仍只加载一份 7.49 MB 的 INT8 权重。模型含私有数据衍生参数，仅供本机个人使用，不随仓库分发，也不替换默认 4M。
+
+相对上一版代码和 Fedora CS，在本轮新留出的 1,581 条自动注音案例中，首选从 1,167 增至 1,186，前五从 1,415 增至 1,431。使用相同的默认 4M 权重，首选从 1,107 增至 1,110，前五从 1,366 增至 1,386。各来源表现不一，不能据此推算日常输入准确率。
+
+同机四轮逐键回放，默认 4M 的 Session P95 从 13.65 降至 4.98 ms，7M 从 18.64 降至 7.03 ms。包含模型评分，不含 IBus 或桌面绘制。见[逐键性能与候选质量](docs/DEVELOPMENT.md#逐键性能与候选质量)。
+
+已有本机权重时，可先在终端试用。升级前正常退出砚流服务；首次安装去掉 `--upgrade`，回退见[安装说明](packaging/README.md)。
+
+```sh
+model="$PWD/data/models/yanliu-7m-fedora-rank"
+target/release/yanliu --model "$model/sentence-model.safetensors" decode shujujiegou --context 算法与
+YANLIU_MODEL_DIR="$model" ./packaging/install-local.sh --upgrade
+```
+
+**上一版 7M Fedora CS。** 从下方的 7M 语境折中模型继续训练，加入 GNOME、Linux 和编程资料、本地助手回复及单独合成的中文案例，并混入日常对话。CPU 只加载一份约 7.49 MB 的 INT8 权重。原文和权重均为私有数据，不随仓库分发，不替换默认下载。
+
+当时留出的 1,500 条技术案例中，相对原 7M，首选从 1,272 增至 1,294，前五从 1,445 增至 1,460。已观测的 2,000 条日常整句回归中，首选从 1,463 降至 1,459，前五从 1,778 降至 1,758。案例为自动注音，不能推断日常准确率。详见[本机训练和评估](docs/DEVELOPMENT.md#计算机领域继续训练)。
+
 本机试用中文语境排序，见 [7M 语境折中模型与运行命令](data/model-cards/yanliu-7m-wise/README.md)。它保留了[上一版语境微调](data/model-cards/yanliu-7m-context/README.md)的部分同音词收益，在已观测的 2,000 条整句回归上恢复到通用 7M v4 水平。这份权重不随仓库分发，默认下载模型不变。
 
 默认下载仍是 `models-v2` 的 4M 权重，实际 448 万参数，INT8 文件约 4.73 MB。日常运行只用本机 CPU，不调用远端大模型；已有 CPU 安装升级保留已安装模型。

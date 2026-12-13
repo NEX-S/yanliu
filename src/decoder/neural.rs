@@ -1,14 +1,14 @@
 use super::{
     BEAM, Candidate, CandidateSource, Decoder, SPAN_ENTRIES, ScannedInput, allowed, scan_input,
 };
-use chinese_ime_lm::{ModelError, Prefix, Reranker, SentenceModel};
+use chinese_ime_lm::{ModelError, Prefix, PrefixCache, Reranker, SentenceModel};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Copy)]
 struct Edge {
     end: usize,
     character: char,
-    weight: f32,
+    prior: f32,
 }
 
 struct Path {
@@ -19,19 +19,17 @@ struct Path {
     prefix: Option<Arc<Prefix>>,
 }
 
-struct Extension {
-    text: String,
+struct Extension<'a> {
+    parent: &'a Path,
+    character: char,
     end: usize,
     language: f32,
     score: f32,
-    parent: usize,
-    character: char,
 }
 
 struct Finished {
     candidate: Candidate,
     language: f32,
-    parent: Option<Arc<Prefix>>,
 }
 
 impl Decoder {
@@ -67,13 +65,13 @@ impl Decoder {
             prefix: None,
         }];
         let mut finished: Vec<Finished> = Vec::new();
-        let mut openings = Vec::new();
+        let mut search = PrefixCache::default();
         for length in 1..=longest {
             if !still_current() {
                 return Ok(None);
             }
             let mut extensions = Vec::new();
-            for (parent, path) in paths.iter().enumerate() {
+            for path in &paths {
                 if !still_current() {
                     return Ok(None);
                 }
@@ -82,37 +80,41 @@ impl Decoder {
                     let probability = model
                         .next_log_probability(prefix, arc.character)
                         .expect("DAG characters belong to the model vocabulary");
-                    let mut text = path.text.clone();
-                    text.push(arc.character);
                     extensions.push(Extension {
-                        text,
+                        parent: path,
+                        character: arc.character,
                         end: arc.end,
                         language: path.language + probability,
-                        score: path.score + (arc.weight + 1.0).ln() / 14.0 - 2.0,
-                        parent,
-                        character: arc.character,
+                        score: path.score + arc.prior - 2.0,
                     });
                 }
             }
-            extensions.sort_by(|a, b| {
-                b.language
-                    .total_cmp(&a.language)
+            // Paths at the same depth pay the same per-character cost. Use
+            // frequency to guide pruning without changing the model likelihood.
+            extensions.sort_unstable_by(|a, b| {
+                (b.language + b.score)
+                    .total_cmp(&(a.language + a.score))
                     .then(b.score.total_cmp(&a.score))
-                    .then(a.text.cmp(&b.text))
+                    .then_with(|| a.parent.text.cmp(&b.parent.text))
+                    .then(a.character.cmp(&b.character))
                     .then(a.end.cmp(&b.end))
             });
             let mut seen = HashSet::new();
-            extensions.retain(|extension| seen.insert((extension.text.clone(), extension.end)));
-            extensions.truncate(BEAM);
+            let best = extensions
+                .into_iter()
+                .filter(|e| seen.insert((&e.parent.text, e.character, e.end)))
+                .take(BEAM);
             let mut continuing = Vec::with_capacity(BEAM);
-            for extension in extensions {
+            for extension in best {
                 if !still_current() {
                     return Ok(None);
                 }
+                let mut text = extension.parent.text.clone();
+                text.push(extension.character);
                 if extension.end == input.key.len() {
                     finished.push(Finished {
                         candidate: Candidate {
-                            text: extension.text,
+                            text,
                             consumed: input.raw_ends[extension.end],
                             source: if length == 1 {
                                 CandidateSource::ExactDictionary
@@ -122,61 +124,28 @@ impl Decoder {
                             score: extension.score,
                         },
                         language: extension.language / length as f32,
-                        parent: paths[extension.parent].prefix.clone(),
                     });
                 } else {
-                    continuing.push(extension);
+                    continuing.push((extension, text));
                 }
             }
-            let mut prefixes = Vec::with_capacity(continuing.len());
-            for chunk in continuing.chunks(4) {
-                if !still_current() {
-                    return Ok(None);
-                }
-                let cached: Vec<_> = chunk
-                    .iter()
-                    .map(|extension| prepared.reuse_prefix(&extension.text))
-                    .collect();
-                let missing: Vec<_> = chunk
-                    .iter()
-                    .zip(&cached)
-                    .filter(|(_, cached)| cached.is_none())
-                    .map(|(extension, _)| {
-                        (
-                            paths[extension.parent].prefix.as_deref().unwrap_or(root),
-                            extension.character,
-                        )
-                    })
-                    .collect();
-                let fresh = if missing.is_empty() {
-                    Vec::new()
-                } else {
-                    model
-                        .advance(&missing)
-                        .expect("DAG characters belong to the model vocabulary")
-                };
-                let mut fresh = fresh.into_iter();
-                prefixes.extend(cached.into_iter().map(|cached| {
-                    cached.unwrap_or_else(|| {
-                        Arc::new(fresh.next().expect("every uncached branch was advanced"))
-                    })
-                }));
-            }
-            let next = continuing
+            let branches: Vec<_> = continuing
+                .iter()
+                .map(|(e, text)| (e.parent.prefix.as_deref().unwrap_or(root), text.as_str()))
+                .collect();
+            let Some(prefixes) = prepared.advance(&branches, &mut search, &mut still_current)
+            else {
+                return Ok(None);
+            };
+            paths = continuing
                 .into_iter()
                 .zip(prefixes)
-                .map(|(extension, prefix)| {
-                    // A changed pinyin suffix often leaves the first two characters unchanged.
-                    if length <= 2 {
-                        openings.push((extension.text.clone(), Arc::clone(&prefix)));
-                    }
-                    Path {
-                        text: extension.text,
-                        end: extension.end,
-                        language: extension.language,
-                        score: extension.score,
-                        prefix: Some(prefix),
-                    }
+                .map(|((extension, text), prefix)| Path {
+                    text,
+                    end: extension.end,
+                    language: extension.language,
+                    score: extension.score,
+                    prefix: Some(prefix),
                 })
                 .collect();
             finished.sort_by(|a, b| {
@@ -185,10 +154,7 @@ impl Decoder {
                     .then(b.candidate.score.total_cmp(&a.candidate.score))
                     .then(a.candidate.text.cmp(&b.candidate.text))
             });
-            let mut seen = HashSet::new();
-            finished.retain(|path| seen.insert(path.candidate.text.clone()));
             finished.truncate(BEAM);
-            paths = next;
             if paths.is_empty() {
                 break;
             }
@@ -196,22 +162,10 @@ impl Decoder {
         if !still_current() {
             return Ok(None);
         }
-        drop(paths);
-        let mut candidates = Vec::with_capacity(finished.len());
-        let mut parents = Vec::with_capacity(finished.len());
-        let mut seen = HashSet::new();
-        for path in finished {
-            if let Some(prefix) = path.parent {
-                let mut text = path.candidate.text.clone();
-                text.pop();
-                if seen.insert(text.clone()) {
-                    parents.push((text, prefix));
-                }
-            }
-            candidates.push(path.candidate);
-        }
-        reranker.retain_search_prefixes(parents, openings);
-        Ok(Some(candidates))
+        reranker.retain_search_prefixes(search);
+        Ok(Some(
+            finished.into_iter().map(|path| path.candidate).collect(),
+        ))
     }
 
     fn neural_arcs(
@@ -249,7 +203,7 @@ impl Decoder {
                     arcs[start].push(Edge {
                         end,
                         character,
-                        weight: entry.weight,
+                        prior: super::entry_prior(&entry),
                     });
                     longest[start] = longest[start].max(longest[end] + 1);
                 }

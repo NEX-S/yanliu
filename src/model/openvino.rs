@@ -280,7 +280,9 @@ mod tests {
             ("请检查", vec!["编译错误", "边译错误", "编译", "变异"]),
         ] {
             let actual = ranker.log_probabilities(context, &candidates).unwrap();
-            let expected = cpu.log_probabilities(context, &candidates);
+            let expected = cpu
+                .log_probabilities(context, &candidates, || true)
+                .unwrap();
             for (actual, expected) in actual.iter().zip(&expected) {
                 assert!(
                     (actual - expected).abs() < if device == "gpu" { 0.0001 } else { 0.03 },

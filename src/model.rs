@@ -100,15 +100,16 @@ impl Model {
         if !still_current() {
             return Ok(None);
         }
-        let promotion = self.score_candidates(session, &included)?;
-        Ok(still_current().then_some(promotion))
+        let promotion = self.score_candidates(session, &included, &mut still_current)?;
+        Ok(promotion.filter(|_| still_current()))
     }
 
     fn score_candidates(
         &mut self,
         session: &SessionSnapshot,
         included: &[usize],
-    ) -> Result<Promotion> {
+        still_current: impl FnMut() -> bool,
+    ) -> Result<Option<Promotion>> {
         let SessionSnapshot {
             input,
             context,
@@ -123,47 +124,38 @@ impl Model {
             Backend::Accelerator(_) => 9,
         };
         let mut considered = shortlist(input, context, candidates, personal.is_some(), limit);
-        if !considered.is_empty() {
-            for &index in included {
-                let candidate = &candidates[index];
-                if answers_input(input, candidate)
-                    && candidate.source.is_correction() == candidates[0].source.is_correction()
-                    && !considered.contains(&index)
-                {
-                    considered.push(index);
-                }
-            }
-        }
         if !considered.is_empty() && matches!(&self.backend, Backend::Cpu(_)) {
             // CPU single characters share the prefix's next-character distribution and need
             // no tail inference. The fixed accelerator IR keeps its nine-candidate batch.
-            for (index, _) in candidates
+            let eligible = |&i: &usize| candidates[i].competes_with(&candidates[0], input);
+            let singles = candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| {
-                    answers_input(input, c)
-                        && c.source.is_correction() == candidates[0].source.is_correction()
-                        && c.text.chars().count() == 1
-                        && c.text
-                            .chars()
-                            .all(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+                .filter_map(|(i, c)| {
+                    let mut chars = c.text.chars();
+                    matches!(
+                        (chars.next(), chars.next()),
+                        (Some('\u{4e00}'..='\u{9fff}'), None)
+                    )
+                    .then_some(i)
                 })
-                .take(64)
-            {
+                .filter(eligible)
+                .take(64);
+            for index in included.iter().copied().filter(eligible).chain(singles) {
                 if !considered.contains(&index) {
                     considered.push(index);
                 }
             }
         }
         if considered.len() < 2 {
-            return Ok(Promotion {
+            return Ok(Some(Promotion {
                 prior_scale: 1.0,
                 margin: PROMOTION_MARGIN,
                 index: None,
                 order: Vec::new(),
                 scores: Vec::new(),
                 feedback: false,
-            });
+            }));
         }
         let considered_candidates = || considered.iter().map(|&i| &candidates[i]);
         let texts: Vec<&str> = considered_candidates().map(|c| c.text.as_str()).collect();
@@ -177,11 +169,16 @@ impl Model {
                 )) {
             (vec![0.0; texts.len()], false)
         } else {
-            self.language_scores(
+            let Some(result) = self.language_scores(
                 context,
                 &texts,
                 candidates[0].source == CandidateSource::Composed,
+                still_current,
             )?
+            else {
+                return Ok(None);
+            };
+            result
         };
         let language: Vec<_> = considered.iter().copied().zip(language).collect();
         let feedback = personal.is_some()
@@ -190,10 +187,7 @@ impl Model {
             && matches!(
                 candidates[0].source,
                 CandidateSource::ExactDictionary | CandidateSource::User
-            )
-            && considered_candidates().all(|candidate| {
-                answers_input(input, candidate) && !candidate.source.is_correction()
-            });
+            );
         let (personal, counts) = match personal {
             Some(learning) => (
                 learning.personal_scores(input, context, considered_candidates()),
@@ -201,7 +195,7 @@ impl Model {
             ),
             None => (vec![0.0; considered.len()], vec![0; considered.len()]),
         };
-        let (scores, prior_scale) = fuse_scores(
+        let (scores, prior_scale, margin) = fuse_scores(
             candidates,
             context,
             &language,
@@ -210,15 +204,14 @@ impl Model {
             &candidates[0].source,
             candidates[0].score,
         );
-        let margin = PROMOTION_MARGIN / prior_scale;
-        Ok(Promotion {
+        Ok(Some(Promotion {
             index: best_promotion(&scores, margin),
             order: scored_order(&scores),
             prior_scale,
             margin,
             scores,
             feedback,
-        })
+        }))
     }
 
     fn language_scores(
@@ -226,7 +219,8 @@ impl Model {
         context: &str,
         texts: &[&str],
         composed_leader: bool,
-    ) -> Result<(Vec<f32>, bool)> {
+        still_current: impl FnMut() -> bool,
+    ) -> Result<Option<(Vec<f32>, bool)>> {
         let window = match &self.backend {
             Backend::Cpu(reranker) => reranker.model().context_length(),
             #[cfg(feature = "accelerator")]
@@ -238,7 +232,7 @@ impl Model {
         if texts.iter().any(|text| {
             text.chars().count() >= window || text.bytes().any(|b| b.is_ascii_alphabetic())
         }) {
-            return Ok((vec![0.0; texts.len()], false));
+            return Ok(Some((vec![0.0; texts.len()], false)));
         }
         let known: Vec<_> = texts
             .iter()
@@ -256,11 +250,17 @@ impl Model {
         // UNK describes every missing character together, not the specific candidate. Without
         // a representable leader there is no comparable language prior for a promotion.
         if known.first() != Some(&0) || known.len() < 2 {
-            return Ok((vec![0.0; texts.len()], false));
+            return Ok(Some((vec![0.0; texts.len()], false)));
         }
         let known_texts: Vec<_> = known.iter().map(|&index| texts[index]).collect();
         let known_scores = match &mut self.backend {
-            Backend::Cpu(reranker) => reranker.log_probabilities(context, &known_texts),
+            Backend::Cpu(reranker) => {
+                let Some(scores) = reranker.log_probabilities(context, &known_texts, still_current)
+                else {
+                    return Ok(None);
+                };
+                scores
+            }
             #[cfg(feature = "accelerator")]
             Backend::Accelerator(ranker) => ranker.log_probabilities(context, &known_texts)?,
         };
@@ -280,7 +280,7 @@ impl Model {
                 score
             };
         }
-        Ok((scores, all_known))
+        Ok(Some((scores, all_known)))
     }
 }
 
@@ -292,16 +292,23 @@ pub(crate) fn fuse_scores(
     counts: &[u32],
     leader_source: &CandidateSource,
     leader_score: f32,
-) -> (Vec<CandidateScore>, f32) {
-    let dictionary_prior = matches!(
-        leader_source,
-        CandidateSource::ExactDictionary | CandidateSource::User
-    );
+) -> (Vec<CandidateScore>, f32, f32) {
+    let has_language = language.iter().any(|&(_, score)| score != 0.0);
+    let (dictionary_weight, margin) = match leader_source {
+        // Path costs, likelihood and the promotion margin use the same denominator.
+        CandidateSource::Composed if has_language => {
+            let len = candidates[0].text.chars().count() as f32;
+            (0.5 / len, 1.0 / len)
+        }
+        CandidateSource::ExactDictionary if has_language => (STATIC_GAP_PENALTY, 0.05),
+        CandidateSource::ExactDictionary | CandidateSource::User => {
+            (STATIC_GAP_PENALTY, PROMOTION_MARGIN)
+        }
+        _ => (0.0, PROMOTION_MARGIN),
+    };
     // Neutral language evidence must preserve explicit choices. A scored User leader
     // must not flatten static gaps merely because personal ordering moved it first.
-    let reference = if *leader_source == CandidateSource::User
-        && language.iter().any(|&(_, score)| score != 0.0)
-    {
+    let reference = if *leader_source == CandidateSource::User && has_language {
         language
             .iter()
             .map(|&(index, _)| candidates[index].score)
@@ -327,11 +334,7 @@ pub(crate) fn fuse_scores(
             },
             personal,
             count,
-            dictionary: if dictionary_prior {
-                -STATIC_GAP_PENALTY * (reference - candidates[index].score).max(0.0)
-            } else {
-                0.0
-            },
+            dictionary: -dictionary_weight * (reference - candidates[index].score).max(0.0),
             frequency: 0.15 * (count as f32).ln_1p(),
             total: 0.0,
         })
@@ -357,7 +360,7 @@ pub(crate) fn fuse_scores(
             + score.personal
             + score.frequency;
     }
-    (scores, prior_scale)
+    (scores, prior_scale, margin / prior_scale)
 }
 
 #[cfg(test)]
@@ -399,10 +402,6 @@ fn scored_order(scores: &[CandidateScore]) -> Vec<usize> {
     sorted.into_iter().map(|score| score.index).collect()
 }
 
-fn answers_input(input: &str, candidate: &Candidate) -> bool {
-    candidate.consumed == input.len() && candidate.source != CandidateSource::Completion
-}
-
 fn single_initial(input: &str) -> bool {
     input.len() == 1 && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.as_bytes()[0].to_ascii_lowercase())
 }
@@ -418,7 +417,7 @@ fn shortlist(
     let Some(leader) = candidates.first() else {
         return Vec::new();
     };
-    if !answers_input(input, leader)
+    if !leader.converts(input)
         || (!personal
             && (single_initial(input)
                 || leader.source == CandidateSource::User
@@ -426,10 +425,8 @@ fn shortlist(
     {
         return Vec::new();
     }
-    let mut eligible = candidates.iter().enumerate().filter_map(|(i, c)| {
-        (answers_input(input, c) && c.source.is_correction() == leader.source.is_correction())
-            .then_some(i)
-    });
+    let mut eligible =
+        (0..candidates.len()).filter(|&i| candidates[i].competes_with(leader, input));
     let mut selected: Vec<usize> = eligible.by_ref().take(limit - 2).collect();
     for i in eligible.clone() {
         if selected.len() == limit {
@@ -495,7 +492,7 @@ mod tests {
             ("复制网页链接后，检查", None),
             ("检查", None),
         ] {
-            let (scores, _) = fuse_scores(
+            let (scores, _, margin) = fuse_scores(
                 &candidates,
                 context,
                 &[(0, -2.0), (1, -2.0)],
@@ -504,7 +501,29 @@ mod tests {
                 &candidates[0].source,
                 candidates[0].score,
             );
-            assert_eq!(best_promotion(&scores, PROMOTION_MARGIN), winner);
+            assert_eq!(best_promotion(&scores, margin), winner);
+        }
+    }
+
+    #[test]
+    fn evidence_for_one_changed_character_is_not_diluted_by_a_long_sentence() {
+        for text in ["输入", "检查中文输入"] {
+            let mut candidates = [text, &text.replace('入', "出")]
+                .map(|word| candidate(word, 12, CandidateSource::Composed));
+            candidates[1].score = candidates[0].score - 1.0;
+            let len = text.chars().count() as f32;
+            for (advantage, expected) in [(1.4, None), (1.6, Some(1))] {
+                let (scores, _, margin) = fuse_scores(
+                    &candidates,
+                    "",
+                    &[(0, -3.0), (1, -3.0 + advantage / len)],
+                    &[0.0; 2],
+                    &[0; 2],
+                    &candidates[0].source,
+                    candidates[0].score,
+                );
+                assert_eq!(best_promotion(&scores, margin), expected);
+            }
         }
     }
 
@@ -542,9 +561,15 @@ mod tests {
         ];
         for context in ["", "我去", "此时此刻", "乘火车前往"] {
             let mut session = snapshot("xian", context, &candidates);
-            let base = model.score_candidates(&session, &[]).unwrap();
+            let base = model
+                .score_candidates(&session, &[], || true)
+                .unwrap()
+                .unwrap();
             session.learning = Some(Arc::new(Learning::new(true)));
-            let personal = model.score_candidates(&session, &[]).unwrap();
+            let personal = model
+                .score_candidates(&session, &[], || true)
+                .unwrap()
+                .unwrap();
             assert_eq!(base.index, personal.index, "context={context}");
             assert_eq!(personal.prior_scale, 1.0);
             assert_eq!(
@@ -562,19 +587,22 @@ mod tests {
             candidate("西安", 4, CandidateSource::Composed),
         ];
         let raw = model
-            .language_scores("我去", &["现", "西安"], false)
+            .language_scores("我去", &["现", "西安"], false, || true)
+            .unwrap()
             .unwrap()
             .0;
         assert!(raw[1] > raw[0] + PROMOTION_MARGIN);
         let result = model
-            .score_candidates(&snapshot("xian", "我去", &candidates), &[])
+            .score_candidates(&snapshot("xian", "我去", &candidates), &[], || true)
+            .unwrap()
             .unwrap();
         assert_eq!(result.index, Some(1));
         assert_eq!(result.scores[1].language, raw[1]);
         assert_eq!(result.scores[1].dictionary, 0.0);
         candidates[1].score = 0.5;
         let result = model
-            .score_candidates(&snapshot("xian", "我去", &candidates), &[])
+            .score_candidates(&snapshot("xian", "我去", &candidates), &[], || true)
+            .unwrap()
             .unwrap();
         assert_eq!(result.scores[1].language, raw[1]);
         assert_eq!(result.scores[1].dictionary, -1.0);
@@ -593,7 +621,10 @@ mod tests {
         for (candidate, score) in session.candidates.iter_mut().zip([3.0, 2.0, 1.0]) {
             candidate.score = score;
         }
-        let before = model.score_candidates(&session, &[]).unwrap();
+        let before = model
+            .score_candidates(&session, &[], || true)
+            .unwrap()
+            .unwrap();
         assert!(before.scores.iter().any(|score| score.language != 0.0));
         assert!(before.scores[0].dictionary > before.scores[1].dictionary);
         let expected: Vec<_> = before
@@ -608,7 +639,10 @@ mod tests {
             .collect();
         session.candidates.rotate_right(1);
         session.candidates[0].source = CandidateSource::User;
-        let after = model.score_candidates(&session, &[]).unwrap();
+        let after = model
+            .score_candidates(&session, &[], || true)
+            .unwrap()
+            .unwrap();
         for (text, dictionary) in expected {
             let actual = after
                 .scores
@@ -628,17 +662,41 @@ mod tests {
         let mut session = snapshot("ni", "道路上的", &candidates);
         session.learning = Some(Arc::new(Learning::new(true)));
         let mut model = model();
-        assert!(model.score_candidates(&session, &[]).unwrap().feedback);
+        assert!(
+            model
+                .score_candidates(&session, &[], || true)
+                .unwrap()
+                .unwrap()
+                .feedback
+        );
         session.candidates[0].source = CandidateSource::Composed;
-        assert!(!model.score_candidates(&session, &[]).unwrap().feedback);
+        assert!(
+            !model
+                .score_candidates(&session, &[], || true)
+                .unwrap()
+                .unwrap()
+                .feedback
+        );
         session.candidates[0].source = CandidateSource::ExactDictionary;
         for text in ["B站", "㨎"] {
             session.candidates[1].text = text.into();
-            assert!(!model.score_candidates(&session, &[]).unwrap().feedback);
+            assert!(
+                !model
+                    .score_candidates(&session, &[], || true)
+                    .unwrap()
+                    .unwrap()
+                    .feedback
+            );
         }
         session.candidates[1].text = "泥".into();
         session.context.clear();
-        assert!(!model.score_candidates(&session, &[]).unwrap().feedback);
+        assert!(
+            !model
+                .score_candidates(&session, &[], || true)
+                .unwrap()
+                .unwrap()
+                .feedback
+        );
     }
 
     #[test]
@@ -753,22 +811,10 @@ mod tests {
 
     #[test]
     fn facts_use_consumed_input_instead_of_character_count() {
-        assert!(answers_input(
-            "xian",
-            &candidate("现", 4, CandidateSource::Composed)
-        ));
-        assert!(answers_input(
-            "xian",
-            &candidate("西安", 4, CandidateSource::Composed)
-        ));
-        assert!(!answers_input(
-            "xian",
-            &candidate("西", 2, CandidateSource::Composed)
-        ));
-        assert!(!answers_input(
-            "xian",
-            &candidate("西安", 4, CandidateSource::Completion)
-        ));
+        assert!(candidate("现", 4, CandidateSource::Composed).converts("xian"));
+        assert!(candidate("西安", 4, CandidateSource::Composed).converts("xian"));
+        assert!(!candidate("西", 2, CandidateSource::Composed).converts("xian"));
+        assert!(!candidate("西安", 4, CandidateSource::Completion).converts("xian"));
     }
 
     #[test]
@@ -820,7 +866,10 @@ mod tests {
             .position(|c| c.text == "剂")
             .unwrap();
         assert!(index >= 16);
-        let promotion = model().score_candidates(&snapshot, &[]).unwrap();
+        let promotion = model()
+            .score_candidates(&snapshot, &[], || true)
+            .unwrap()
+            .unwrap();
         let score = promotion
             .scores
             .iter()
@@ -838,7 +887,8 @@ mod tests {
         let mut model = model();
         assert!(
             model
-                .language_scores("我马上", &["了", "来"], false)
+                .language_scores("我马上", &["了", "来"], false, || true)
+                .unwrap()
                 .unwrap()
                 .0
                 .iter()
@@ -862,7 +912,10 @@ mod tests {
                     session.insert("l").unwrap();
                     assert_eq!(session.candidates()[0].source, CandidateSource::User);
                 }
-                let result = model.score_candidates(&session.snapshot(), &[]).unwrap();
+                let result = model
+                    .score_candidates(&session.snapshot(), &[], || true)
+                    .unwrap()
+                    .unwrap();
                 if contextual {
                     assert_eq!(result.scores.len(), 2);
                     assert!(result.scores.iter().all(|score| score.language == 0.0));
@@ -893,7 +946,8 @@ mod tests {
         let mut model = model();
         assert_eq!(
             model
-                .language_scores("视频", &["避战", "必占", "B站"], false)
+                .language_scores("视频", &["避战", "必占", "B站"], false, || true)
+                .unwrap()
                 .unwrap()
                 .0,
             vec![0.0; 3]
@@ -901,14 +955,16 @@ mod tests {
         let long = "字".repeat(342);
         assert_eq!(
             model
-                .language_scores("前文", &[&long, "你"], false)
+                .language_scores("前文", &[&long, "你"], false, || true)
+                .unwrap()
                 .unwrap()
                 .0,
             vec![0.0; 2]
         );
         assert!(
             model
-                .language_scores("视频", &["避战", "必占"], false)
+                .language_scores("视频", &["避战", "必占"], false, || true)
+                .unwrap()
                 .unwrap()
                 .0
                 .iter()
@@ -921,7 +977,8 @@ mod tests {
         ];
         assert_eq!(
             model
-                .score_candidates(&snapshot("bizhan", "视频", &candidates), &[])
+                .score_candidates(&snapshot("bizhan", "视频", &candidates), &[], || true)
+                .unwrap()
                 .unwrap()
                 .index,
             None
@@ -942,9 +999,14 @@ mod tests {
         for character in ['㨎', '𠮷'] {
             assert!(!sentence_model.contains_character(character));
         }
-        let known = model.language_scores("出", &["如", "入"], false).unwrap().0;
+        let known = model
+            .language_scores("出", &["如", "入"], false, || true)
+            .unwrap()
+            .unwrap()
+            .0;
         let mixed = model
-            .language_scores("出", &["如", "㨎", "入"], false)
+            .language_scores("出", &["如", "㨎", "入"], false, || true)
+            .unwrap()
             .unwrap()
             .0;
         assert_eq!(mixed, vec![known[0], known[0], known[1]]);
@@ -954,13 +1016,15 @@ mod tests {
         );
         assert_eq!(
             model
-                .language_scores("出", &["㨎", "如", "入"], false)
+                .language_scores("出", &["㨎", "如", "入"], false, || true)
+                .unwrap()
                 .unwrap()
                 .0,
             vec![0.0; 3]
         );
         let scores = model
-            .language_scores("好", &["对", "㨎", "𠮷"], false)
+            .language_scores("好", &["对", "㨎", "𠮷"], false, || true)
+            .unwrap()
             .unwrap()
             .0;
         assert_eq!(scores, vec![0.0; 3]);
@@ -971,12 +1035,15 @@ mod tests {
         let mut model = model();
         let texts = ["手间吗", "手机按摩", "现", "㨎㨎㨎㨎㨎"];
         let raw = match &mut model.backend {
-            Backend::Cpu(reranker) => reranker.log_probabilities("可以借用一下洗", &texts[..3]),
+            Backend::Cpu(reranker) => reranker
+                .log_probabilities("可以借用一下洗", &texts[..3], || true)
+                .unwrap(),
             #[cfg(feature = "accelerator")]
             Backend::Accelerator(_) => unreachable!("the test fixture loads the CPU model"),
         };
         let scores = model
-            .language_scores("可以借用一下洗", &texts, true)
+            .language_scores("可以借用一下洗", &texts, true, || true)
+            .unwrap()
             .unwrap()
             .0;
         assert_eq!(scores[0], raw[0]);
@@ -990,12 +1057,18 @@ mod tests {
             .map(|text| candidate(text, input.len(), CandidateSource::Composed))
             .collect();
         let mut session = snapshot(input, "可以借用一下洗", &candidates);
-        let composed = model.score_candidates(&session, &[]).unwrap();
+        let composed = model
+            .score_candidates(&session, &[], || true)
+            .unwrap()
+            .unwrap();
         assert_eq!(composed.scores[1].language, scores[1]);
         for source in [CandidateSource::ExactDictionary, CandidateSource::User] {
             session.candidates[0].source = source;
             session.learning = Some(Arc::new(Learning::new(true)));
-            let direct = model.score_candidates(&session, &[]).unwrap();
+            let direct = model
+                .score_candidates(&session, &[], || true)
+                .unwrap()
+                .unwrap();
             assert_eq!(direct.scores[1].language, raw[1]);
             assert_eq!(direct.scores[3].language, raw[0]);
         }
@@ -1053,7 +1126,8 @@ mod tests {
             candidate("西安", 4, CandidateSource::ExactDictionary),
         ];
         assert_eq!(
-            used.score_candidates(&snapshot("xian", "我去", &previous), &[])
+            used.score_candidates(&snapshot("xian", "我去", &previous), &[], || true)
+                .unwrap()
                 .unwrap()
                 .index,
             Some(1)
@@ -1064,11 +1138,13 @@ mod tests {
             candidate("我今天去伤斑", input.len(), CandidateSource::Composed),
         ];
         assert_eq!(
-            used.score_candidates(&snapshot(input, "", &candidates), &[])
+            used.score_candidates(&snapshot(input, "", &candidates), &[], || true)
+                .unwrap()
                 .unwrap()
                 .index,
             model()
-                .score_candidates(&snapshot(input, "", &candidates), &[])
+                .score_candidates(&snapshot(input, "", &candidates), &[], || true)
+                .unwrap()
                 .unwrap()
                 .index
         );
@@ -1097,7 +1173,8 @@ mod tests {
         ];
         let promote = |model: &mut Model, context: &str, candidates: &[Candidate]| {
             model
-                .score_candidates(&snapshot("xian", context, candidates), &[])
+                .score_candidates(&snapshot("xian", context, candidates), &[], || true)
+                .unwrap()
                 .unwrap()
                 .index
         };

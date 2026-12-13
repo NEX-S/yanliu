@@ -241,7 +241,7 @@ def source_records(source, paths):
                     yield group, group, group_split(source, group), row["output"]
 
 
-def evaluation_exclusions(paths):
+def evaluation_exclusions(paths, minimum=6):
     values = set()
     files = []
     for path in paths:
@@ -256,7 +256,7 @@ def evaluation_exclusions(paths):
                     for gold in golds:
                         if isinstance(gold, str):
                             text = canonical(CONVERT.convert(unicodedata.normalize("NFC", context + gold)))
-                            if len(text) >= 6:
+                            if len(text) >= minimum:
                                 values.add(text)
     return values, files
 

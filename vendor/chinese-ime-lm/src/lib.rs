@@ -204,83 +204,13 @@ impl std::fmt::Debug for Reranker {
 
 /// The per-layer keys and values for a prefix, so that scoring several candidates against the same
 /// committed text runs the prefix once instead of once per candidate.
-#[derive(Clone)]
 pub struct Prefix {
-    length: usize,
-    keys: Vec<Vec<f32>>,
-    values: Vec<Vec<f32>>,
+    /// Each token owns [key, value] for all layers. Siblings only copy the handles.
+    history: Vec<Arc<[f32]>>,
     /// Log probabilities from this prefix state, reused for every candidate opening.
     last_distribution: Vec<f32>,
-    /// Only the uncommitted path, so a search state can become a ranking resume point.
-    hidden: Vec<f32>,
-    cumulative: Vec<f32>,
-}
-
-/// Everything one candidate's run passed through, so that a later run agreeing with part of it can
-/// start from where they stop agreeing instead of from the beginning.
-struct TailRun {
-    /// How many prefix positions sit in front of `keys` and `values`, which hold the prefix's
-    /// entries followed by this run's.
-    base: usize,
-    keys: Vec<Vec<f32>>,
-    values: Vec<Vec<f32>>,
-    /// Contiguous normalized hidden rows, each `n_embd` wide, which predict the next position.
-    hidden: Vec<f32>,
-    /// Log-probability of the run's first `i + 1` tokens, summed left to right.
-    cumulative: Vec<f32>,
-    /// Distribution at the last retained hidden row, or at `base` when there are no new rows.
-    last_distribution: Vec<f32>,
-}
-
-impl TailRun {
-    /// The state after `taken` of this run's tokens, as a prefix a continuation can run against.
-    ///
-    /// The keys and values are truncated rather than rebuilt: position `taken`'s cache is the
-    /// leading part of the one already held.
-    fn resume(&self, taken: usize, n_embd: usize, model: &SentenceModel) -> (Prefix, f32) {
-        let width = (self.base + taken) * n_embd;
-        let last_distribution = if taken == self.hidden.len() / n_embd {
-            self.last_distribution.clone()
-        } else {
-            model.distribution(&self.hidden[(taken - 1) * n_embd..taken * n_embd])
-        };
-        (
-            Prefix {
-                length: self.base + taken,
-                keys: self.keys.iter().map(|key| key[..width].to_vec()).collect(),
-                values: self
-                    .values
-                    .iter()
-                    .map(|value| value[..width].to_vec())
-                    .collect(),
-                last_distribution,
-                hidden: self.hidden[..taken * n_embd].to_vec(),
-                cumulative: self.cumulative[..taken].to_vec(),
-            },
-            self.cumulative[taken - 1],
-        )
-    }
-
-    /// This run's leading `taken` positions followed by `rest`, as one run over the whole
-    /// candidate, so the next keystroke can resume anywhere along it.
-    fn joined(&self, taken: usize, n_embd: usize, carried: f32, rest: TailRun) -> TailRun {
-        TailRun {
-            base: self.base,
-            keys: rest.keys,
-            values: rest.values,
-            hidden: self.hidden[..taken * n_embd]
-                .iter()
-                .copied()
-                .chain(rest.hidden)
-                .collect(),
-            cumulative: self.cumulative[..taken]
-                .iter()
-                .copied()
-                .chain(rest.cumulative.iter().map(|value| carried + value))
-                .collect(),
-            last_distribution: rest.last_distribution,
-        }
-    }
+    /// Sum in reading order, independent of which earlier branches were cached.
+    score: f32,
 }
 
 impl SentenceModel {
@@ -449,31 +379,29 @@ impl SentenceModel {
             .map(|&token| prefix.last_distribution[token as usize])
     }
 
-    /// Advance independent branches together so their projections share weight reads.
-    pub fn advance(&self, branches: &[(&Prefix, char)]) -> Option<Vec<Prefix>> {
+    fn empty_token(&self) -> Arc<[f32]> {
+        vec![0.0; 2 * self.config.n_embd * self.blocks.len()].into()
+    }
+
+    /// Each row has its own KV history; only weight reads are shared.
+    fn advance(&self, branches: &[(&Prefix, u32)]) -> Vec<Prefix> {
         let n_embd = self.config.n_embd;
         let mut x = Vec::with_capacity(branches.len() * n_embd);
         let mut advanced = Vec::with_capacity(branches.len());
-        for &(prefix, character) in branches {
-            let &token = self.index.get(&character)?;
-            assert!(prefix.length < self.config.context);
-            x.extend(self.embed(&[token], prefix.length));
+        for &(prefix, token) in branches {
+            let offset = prefix.history.len();
+            assert!(offset < self.config.context);
+            x.extend(self.embed(&[token], offset));
+            let mut history = Vec::with_capacity(offset + 1);
+            history.extend_from_slice(&prefix.history);
+            history.push(self.empty_token());
             advanced.push(Prefix {
-                length: prefix.length + 1,
-                keys: Vec::with_capacity(self.blocks.len()),
-                values: Vec::with_capacity(self.blocks.len()),
+                history,
                 last_distribution: Vec::new(),
-                hidden: prefix.hidden.clone(),
-                cumulative: {
-                    let mut cumulative = prefix.cumulative.clone();
-                    cumulative.push(
-                        cumulative.last().copied().unwrap_or(0.0)
-                            + prefix.last_distribution[token as usize],
-                    );
-                    cumulative
-                },
+                score: prefix.score + prefix.last_distribution[token as usize],
             });
         }
+        let mut scores = Vec::new();
         for (layer, block) in self.blocks.iter().enumerate() {
             let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
             let qkv = linear(
@@ -483,19 +411,13 @@ impl SentenceModel {
                 n_embd,
                 3 * n_embd,
             );
-            let mut attended = Vec::with_capacity(x.len());
-            // Rows are different sequences: causal attention must never see another branch's KV.
-            for (row, &(prefix, _)) in branches.iter().enumerate() {
-                let qkv = &qkv[row * 3 * n_embd..(row + 1) * 3 * n_embd];
-                let mut keys = Vec::with_capacity(prefix.keys[layer].len() + n_embd);
-                let mut values = Vec::with_capacity(prefix.values[layer].len() + n_embd);
-                keys.extend_from_slice(&prefix.keys[layer]);
-                values.extend_from_slice(&prefix.values[layer]);
-                keys.extend_from_slice(&qkv[n_embd..2 * n_embd]);
-                values.extend_from_slice(&qkv[2 * n_embd..]);
-                attended.extend(self.attention(&qkv[..n_embd], &keys, &values, 1, prefix.length));
-                advanced[row].keys.push(keys);
-                advanced[row].values.push(values);
+            let mut attended = vec![0.0; x.len()];
+            for ((prefix, row), out) in advanced
+                .iter_mut()
+                .zip(qkv.chunks_exact(3 * n_embd))
+                .zip(attended.chunks_exact_mut(n_embd))
+            {
+                self.attention(row, layer, &mut prefix.history, &mut scores, out);
             }
             let projected = linear(
                 &attended,
@@ -513,16 +435,14 @@ impl SentenceModel {
         let mut logits = vec![0.0; branches.len() * self.config.vocab];
         self.token
             .write_gemm(&normed, n_embd, self.config.vocab, &mut logits);
-        for ((prefix, distribution), hidden) in advanced
+        for (prefix, distribution) in advanced
             .iter_mut()
             .zip(logits.chunks_exact_mut(self.config.vocab))
-            .zip(normed.chunks_exact(n_embd))
         {
             log_softmax_in_place(distribution);
             prefix.last_distribution = distribution.to_vec();
-            prefix.hidden.extend_from_slice(hidden);
         }
-        Some(advanced)
+        advanced
     }
 
     fn encode(&self, text: &str) -> Vec<u32> {
@@ -541,8 +461,27 @@ impl SentenceModel {
             .map(|text| text.chars().count())
             .max()
             .unwrap_or(0);
-        let prefix = self.run_prefix(&self.prefix_tokens(context, longest));
-        self.score_against(&prefix, candidates)
+        let prefix = self.prefix_tokens(context, longest);
+        candidates
+            .iter()
+            .map(|text| {
+                let mut tokens = prefix.clone();
+                let mut total = 0.0;
+                for token in self
+                    .encode(text)
+                    .into_iter()
+                    .take(self.config.context - prefix.len())
+                {
+                    total += self.run_prefix(&tokens).last_distribution[token as usize];
+                    tokens.push(token);
+                }
+                if tokens.len() == prefix.len() {
+                    f32::NEG_INFINITY
+                } else {
+                    total / (tokens.len() - prefix.len()) as f32
+                }
+            })
+            .collect()
     }
 
     /// The committed text as tokens, opened with `BOS` and trimmed to leave room for the longest
@@ -559,22 +498,6 @@ impl SentenceModel {
         tokens.push(BOS);
         tokens.extend_from_slice(&encoded[start..]);
         tokens
-    }
-
-    #[cfg(test)]
-    fn score_against(&self, prefix: &Prefix, candidates: &[&str]) -> Vec<f32> {
-        candidates
-            .iter()
-            .map(|text| {
-                let tail = self.encode(text);
-                if tail.is_empty() {
-                    return f32::NEG_INFINITY;
-                }
-                let limit = self.config.context.saturating_sub(prefix.length).max(1);
-                let tail = &tail[..tail.len().min(limit)];
-                self.score_tail(prefix, tail) / tail.len() as f32
-            })
-            .collect()
     }
 
     fn embed(&self, tokens: &[u32], offset: usize) -> Vec<f32> {
@@ -597,75 +520,8 @@ impl SentenceModel {
     fn run_prefix(&self, tokens: &[u32]) -> Prefix {
         let n_embd = self.config.n_embd;
         let mut x = self.embed(tokens, 0);
-        let mut keys = Vec::with_capacity(self.blocks.len());
-        let mut values = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
-            let qkv = linear(
-                &normed,
-                &block.qkv_weight,
-                &block.qkv_bias,
-                n_embd,
-                3 * n_embd,
-            );
-            let (q, k, v) = split_qkv(&qkv, tokens.len(), n_embd);
-            let attended = self.attention(&q, &k, &v, tokens.len(), 0);
-            let projected = linear(
-                &attended,
-                &block.proj_weight,
-                &block.proj_bias,
-                n_embd,
-                n_embd,
-            );
-            for (slot, value) in x.iter_mut().zip(projected) {
-                *slot += value;
-            }
-            self.feed_forward(&mut x, block);
-            keys.push(k);
-            values.push(v);
-        }
-        let last = (tokens.len() - 1) * n_embd;
-        let last_hidden = layer_norm(&x[last..], &self.final_weight, &self.final_bias, n_embd);
-        let last_distribution = self.distribution(&last_hidden);
-        Prefix {
-            length: tokens.len(),
-            keys,
-            values,
-            last_distribution,
-            hidden: Vec::new(),
-            cumulative: Vec::new(),
-        }
-    }
-
-    /// Runs a candidate against a cached prefix and returns its total log-probability.
-    #[cfg(test)]
-    fn score_tail(&self, prefix: &Prefix, tail: &[u32]) -> f32 {
-        let run = self.run_tail(prefix, tail);
-        run.cumulative[run.cumulative.len() - 1]
-    }
-
-    /// Retains the states needed to score a candidate. Its last token only needs the preceding
-    /// state, so leave it unadvanced; later candidates can resume before that token.
-    ///
-    /// Resuming adds a carried score to each new local cumulative sum. Keep this grouping: f32
-    /// addition cannot be reassociated without changing score bits.
-    fn run_tail(&self, prefix: &Prefix, tail: &[u32]) -> TailRun {
-        let n_embd = self.config.n_embd;
-        let advanced = tail.len() - 1;
-        let first_token = (tail[0] as usize).min(self.config.vocab - 1);
-        if advanced == 0 {
-            return TailRun {
-                base: prefix.length,
-                keys: prefix.keys.clone(),
-                values: prefix.values.clone(),
-                hidden: Vec::new(),
-                cumulative: vec![prefix.last_distribution[first_token]],
-                last_distribution: prefix.last_distribution.clone(),
-            };
-        }
-        let mut x = self.embed(&tail[..advanced], prefix.length);
-        let mut keys_out = Vec::with_capacity(self.blocks.len());
-        let mut values_out = Vec::with_capacity(self.blocks.len());
+        let mut history: Vec<_> = tokens.iter().map(|_| self.empty_token()).collect();
+        let mut scores = Vec::new();
         for (layer, block) in self.blocks.iter().enumerate() {
             let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
             let qkv = linear(
@@ -675,14 +531,14 @@ impl SentenceModel {
                 n_embd,
                 3 * n_embd,
             );
-            let (q, k, v) = split_qkv(&qkv, advanced, n_embd);
-            let mut keys = Vec::with_capacity(prefix.keys[layer].len() + k.len());
-            let mut values = Vec::with_capacity(prefix.values[layer].len() + v.len());
-            keys.extend_from_slice(&prefix.keys[layer]);
-            values.extend_from_slice(&prefix.values[layer]);
-            keys.extend_from_slice(&k);
-            values.extend_from_slice(&v);
-            let attended = self.attention(&q, &keys, &values, advanced, prefix.length);
+            let mut attended = vec![0.0; x.len()];
+            for (step, (row, out)) in qkv
+                .chunks_exact(3 * n_embd)
+                .zip(attended.chunks_exact_mut(n_embd))
+                .enumerate()
+            {
+                self.attention(row, layer, &mut history[..=step], &mut scores, out);
+            }
             let projected = linear(
                 &attended,
                 &block.proj_weight,
@@ -694,32 +550,14 @@ impl SentenceModel {
                 *slot += value;
             }
             self.feed_forward(&mut x, block);
-            keys_out.push(keys);
-            values_out.push(values);
         }
-        let normed = layer_norm(&x, &self.final_weight, &self.final_bias, n_embd);
-
-        // Position i predicts token i + 1. The opening character is therefore predicted by the last
-        // prefix position, and every later one by the tail position before it.
-        let mut running = prefix.last_distribution[first_token];
-        let mut cumulative = Vec::with_capacity(tail.len());
-        cumulative.push(running);
-        let last = (advanced - 1) * n_embd;
-        for (step, row) in normed[..last].chunks_exact(n_embd).enumerate() {
-            running += self.log_probability(row, tail[step + 1]);
-            cumulative.push(running);
-        }
-        let last_distribution = self.distribution(&normed[last..]);
-        let last_token = (tail[advanced] as usize).min(self.config.vocab - 1);
-        running += last_distribution[last_token];
-        cumulative.push(running);
-        TailRun {
-            base: prefix.length,
-            keys: keys_out,
-            values: values_out,
-            hidden: normed,
-            cumulative,
+        let last = (tokens.len() - 1) * n_embd;
+        let last_hidden = layer_norm(&x[last..], &self.final_weight, &self.final_bias, n_embd);
+        let last_distribution = self.distribution(&last_hidden);
+        Prefix {
+            history,
             last_distribution,
+            score: 0.0,
         }
     }
 
@@ -748,18 +586,6 @@ impl SentenceModel {
         }
     }
 
-    /// log P(token) under the tied output projection, computed as the logit minus the log of the
-    /// summed exponentials. The full vocabulary is needed for the denominator, which is why this is
-    /// the most expensive step per scored character.
-    fn log_probability(&self, hidden: &[f32], token: u32) -> f32 {
-        let token = (token as usize).min(self.config.vocab - 1);
-        let n_embd = self.config.n_embd;
-        let mut logits = vec![0.0; self.config.vocab];
-        self.token.write_gemv(hidden, n_embd, &mut logits);
-        let (highest, lnsum) = log_softmax_terms(&logits);
-        ((f64::from(logits[token]) - f64::from(highest)) - lnsum) as f32
-    }
-
     /// log P over the whole vocabulary for the state at `hidden`.
     fn distribution(&self, hidden: &[f32]) -> Vec<f32> {
         let n_embd = self.config.n_embd;
@@ -769,62 +595,72 @@ impl SentenceModel {
         logits
     }
 
-    fn attention(&self, q: &[f32], k: &[f32], v: &[f32], rows: usize, offset: usize) -> Vec<f32> {
-        let n_embd = self.config.n_embd;
-        let heads = self.config.n_head;
-        let width = n_embd / heads;
+    /// The last token is still private until all its layers have been written.
+    fn attention(
+        &self,
+        qkv: &[f32],
+        layer: usize,
+        history: &mut [Arc<[f32]>],
+        scores: &mut Vec<f32>,
+        out: &mut [f32],
+    ) {
+        let n = self.config.n_embd;
+        let width = n / self.config.n_head;
         let scale = 1.0 / (width as f32).sqrt();
-        let total = k.len() / n_embd;
-        let mut out = vec![0.0; rows * n_embd];
-        let mut scores = vec![0.0; total];
-        for row in 0..rows {
-            // Causal: a query at absolute position `offset + row` may attend to itself and earlier.
-            let visible = offset + row + 1;
-            for head in 0..heads {
-                let base = head * width;
-                let query = &q[row * n_embd + base..row * n_embd + base + width];
-                let mut highest = f32::NEG_INFINITY;
-                for (step, score) in scores[..visible].iter_mut().enumerate() {
-                    let key = &k[step * n_embd + base..step * n_embd + base + width];
-                    *score = dot(query, key) * scale;
-                    highest = highest.max(*score);
-                }
-                let mut sum = 0.0;
-                for score in &mut scores[..visible] {
-                    *score = (*score - highest).exp();
-                    sum += *score;
-                }
-                let target = &mut out[row * n_embd + base..row * n_embd + base + width];
-                for (step, &score) in scores[..visible].iter().enumerate() {
-                    let weight = score / sum;
-                    let value = &v[step * n_embd + base..step * n_embd + base + width];
-                    for (slot, &item) in target.iter_mut().zip(value) {
-                        *slot += weight * item;
-                    }
+        let at = 2 * layer * n;
+        let last = Arc::get_mut(history.last_mut().unwrap()).unwrap();
+        last[at..at + 2 * n].copy_from_slice(&qkv[n..]);
+        scores.resize(history.len(), 0.0);
+        for (head, target) in out.chunks_exact_mut(width).enumerate() {
+            let base = head * width;
+            let query = &qkv[base..base + width];
+            let mut highest = f32::NEG_INFINITY;
+            for (token, score) in history.iter().zip(scores.iter_mut()) {
+                let key = &token[at + base..at + base + width];
+                *score = dot(query, key) * scale;
+                highest = highest.max(*score);
+            }
+            let mut sum = 0.0;
+            for score in scores.iter_mut() {
+                *score = (*score - highest).exp();
+                sum += *score;
+            }
+            for (token, &score) in history.iter().zip(scores.iter()) {
+                let weight = score / sum;
+                let value = &token[at + n + base..at + n + base + width];
+                for (slot, &item) in target.iter_mut().zip(value) {
+                    *slot += weight * item;
                 }
             }
         }
-        out
+    }
+}
+/// One completed beam or ranking pass. Long contexts and large models hold fewer
+/// states; the active frontier is independent of this reuse budget.
+#[derive(Default)]
+pub struct PrefixCache {
+    states: HashMap<String, Arc<Prefix>>,
+    bytes: usize,
+}
+
+impl PrefixCache {
+    fn remember(&mut self, text: &str, state: &Arc<Prefix>) {
+        // Each pass visits parents first, so only the final KV row is new.
+        let bytes = (state.last_distribution.len() + state.history.last().unwrap().len())
+            * std::mem::size_of::<f32>()
+            + std::mem::size_of_val(&state.history[..]);
+        if self.bytes + bytes <= 8 * 1024 * 1024 {
+            self.states.insert(text.into(), Arc::clone(state));
+            self.bytes += bytes;
+        }
     }
 }
 
-/// A model plus the prefix it last ran, so that typing does not re-run the committed text.
-///
-/// The prefix is the expensive half of a short decision — nineteen characters of context cost about
-/// as much as the candidates themselves — and it only changes when something is committed, not on
-/// every keystroke. Holding it across keystrokes is what puts the decision inside a frame.
 pub struct Reranker {
-    /// Shared, because the weights are read-only and a host opens a session per focus change.
-    /// Only the cached prefix belongs to one session.
     model: Arc<SentenceModel>,
     cached: Option<(Vec<u32>, Prefix)>,
-    /// Previous ranking runs followed by the current search's finished parents. Scoring replaces
-    /// both with its actual candidates; keeping older frames would grow without a ceiling.
-    resume: Vec<(Vec<u32>, Arc<TailRun>)>,
-    /// Search seeds live only until ranking or the next search, including neutral-score frames.
-    ranked_len: usize,
-    // Opening states of the last completed search, under the same effective root.
-    openings: Vec<(String, Arc<Prefix>)>,
+    search: PrefixCache,
+    ranked: PrefixCache,
 }
 
 impl Reranker {
@@ -832,9 +668,8 @@ impl Reranker {
         Self {
             model,
             cached: None,
-            resume: Vec::new(),
-            ranked_len: 0,
-            openings: Vec::new(),
+            search: PrefixCache::default(),
+            ranked: PrefixCache::default(),
         }
     }
 
@@ -842,13 +677,11 @@ impl Reranker {
         &self.model
     }
 
-    /// Reuse the committed prefix while reserving room for a complete constrained path.
     pub fn prefix(
         &mut self,
         context: &str,
         reserve: usize,
     ) -> Result<(&Self, &Prefix), ModelError> {
-        self.resume.truncate(self.ranked_len);
         if reserve >= self.model.config.context {
             return Err(ModelError::Geometry(format!(
                 "{reserve} output characters leave no BOS position in a {}-position model",
@@ -856,193 +689,132 @@ impl Reranker {
             )));
         }
         self.cache_prefix(context, reserve);
-        Ok((
-            self,
-            &self.cached.as_ref().expect("prefix was just computed").1,
-        ))
-    }
-
-    /// Reuse the previous opening beam or a nonempty path from ranking under this root.
-    pub fn reuse_prefix(&self, text: &str) -> Option<Arc<Prefix>> {
-        if let Some((_, prefix)) = self.openings.iter().find(|(opening, _)| opening == text) {
-            return Some(Arc::clone(prefix));
-        }
-        let tokens = self.model.encode(text);
-        let (_, run) = self.resume.iter().rev().find(|(previous, run)| {
-            previous.starts_with(&tokens)
-                && tokens.len() <= run.hidden.len() / self.model.config.n_embd
-        })?;
-        Some(Arc::new(
-            run.resume(tokens.len(), self.model.config.n_embd, &self.model)
-                .0,
-        ))
-    }
-
-    /// Finished parents feed ranking; opening states can survive a change of pinyin suffix.
-    pub fn retain_search_prefixes(
-        &mut self,
-        parents: Vec<(String, Arc<Prefix>)>,
-        openings: Vec<(String, Arc<Prefix>)>,
-    ) {
-        self.openings = openings;
-        self.resume
-            .extend(parents.into_iter().map(|(text, prefix)| {
-                let prefix = Arc::try_unwrap(prefix).unwrap_or_else(|shared| (*shared).clone());
-                let run = TailRun {
-                    base: prefix.length - prefix.cumulative.len(),
-                    keys: prefix.keys,
-                    values: prefix.values,
-                    hidden: prefix.hidden,
-                    cumulative: prefix.cumulative,
-                    last_distribution: prefix.last_distribution,
-                };
-                (self.model.encode(&text), Arc::new(run))
-            }));
+        Ok((self, &self.cached.as_ref().unwrap().1))
     }
 
     fn cache_prefix(&mut self, context: &str, longest: usize) {
-        // Keyed on the tokens rather than the context string, because two different contexts that
-        // truncate to the same window are the same prefix and must not invalidate each other.
         let tokens = self.model.prefix_tokens(context, longest);
-        let matched = self
-            .cached
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == tokens);
-        if !matched {
-            let prefix = self.model.run_prefix(&tokens);
-            self.cached = Some((tokens, prefix));
-            // Every resume point hangs off the old prefix and means nothing against a new one.
-            self.resume.clear();
-            self.ranked_len = 0;
-            self.openings.clear();
+        if !self.cached.as_ref().is_some_and(|(old, _)| *old == tokens) {
+            let root = self.model.run_prefix(&tokens);
+            self.cached = Some((tokens, root));
+            self.search = PrefixCache::default();
+            self.ranked = PrefixCache::default();
         }
     }
 
-    /// Mean log-probability per character for each candidate, in the order given.
-    ///
-    /// Exposed because the model's opinion is only one term in the decision: combining it with the
-    /// evidence the engine already has is a different question from letting it decide alone, and
-    /// answering that question needs the numbers rather than the verdict.
-    pub fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
+    pub fn retain_search_prefixes(&mut self, search: PrefixCache) {
+        self.search = search;
+    }
+
+    /// Advance all distinct missing prefixes of a single depth. The text includes
+    /// the new character; several dictionary paths may spell the same text.
+    pub fn advance(
+        &self,
+        branches: &[(&Prefix, &str)],
+        next: &mut PrefixCache,
+        mut still_current: impl FnMut() -> bool,
+    ) -> Option<Vec<Arc<Prefix>>> {
+        let mut missing = Vec::new();
+        let mut unique = Vec::new();
+        let mut indices = Vec::with_capacity(branches.len());
+        for &(parent, text) in branches {
+            if let Some(i) = unique.iter().position(|&(key, _)| key == text) {
+                indices.push(i);
+                continue;
+            }
+            let hit = self
+                .search
+                .states
+                .get(text)
+                .or_else(|| self.ranked.states.get(text));
+            if hit.is_none() {
+                let ch = text.chars().next_back().unwrap();
+                let token = self.model.index.get(&ch).copied().unwrap_or(UNK);
+                missing.push((parent, token));
+            }
+            indices.push(unique.len());
+            unique.push((text, hit));
+        }
+        let mut fresh = Vec::with_capacity(missing.len());
+        for batch in missing.chunks(4) {
+            if !still_current() {
+                return None;
+            }
+            fresh.extend(self.model.advance(batch));
+        }
+        let mut fresh = fresh.into_iter();
+        let states: Vec<_> = unique
+            .into_iter()
+            .map(|(text, hit)| {
+                let state = hit
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(fresh.next().unwrap()));
+                next.remember(text, &state);
+                state
+            })
+            .collect();
+        Some(
+            indices
+                .into_iter()
+                .map(|i| Arc::clone(&states[i]))
+                .collect(),
+        )
+    }
+
+    /// Mean log probability. The last character only needs its parent's
+    /// distribution, never its own forward pass.
+    pub fn log_probabilities(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+        mut still_current: impl FnMut() -> bool,
+    ) -> Option<Vec<f32>> {
         let longest = candidates
             .iter()
             .map(|text| text.chars().count())
             .max()
             .unwrap_or(0);
         self.cache_prefix(context, longest);
-        let (_, prefix) = self.cached.as_ref().expect("prefix was just computed");
-        let n_embd = self.model.config.n_embd;
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum SourceKind {
-            Previous,
-            Current,
-        }
-        // Candidates may resume the same run at the same position. Project its hidden state once.
-        let mut resumed: Vec<(SourceKind, usize, usize, Prefix, f32)> = Vec::new();
-        let mut next: Vec<(Vec<u32>, Arc<TailRun>)> = Vec::with_capacity(candidates.len());
-        let mut scores = Vec::with_capacity(candidates.len());
-        for text in candidates {
-            let tail = self.model.encode(text);
-            if tail.is_empty() {
-                scores.push(f32::NEG_INFINITY);
-                continue;
-            }
-            let limit = self
-                .model
-                .config
-                .context
-                .saturating_sub(prefix.length)
-                .max(1);
-            let tail = &tail[..tail.len().min(limit)];
-            // The prefix already predicts every first character; a single character has no
-            // continuation to run or state worth retaining for the next decision.
-            if tail.len() == 1 {
-                let token = (tail[0] as usize).min(self.model.config.vocab - 1);
-                scores.push(prefix.last_distribution[token]);
-                continue;
-            }
-
-            // A complete match needs neither a new last-token run nor a new output projection.
-            if let Some((_, run)) = self
-                .resume
-                .iter()
-                .rev()
-                .chain(next.iter().rev())
-                .find(|(tokens, _)| tokens.as_slice() == tail)
-            {
-                let run = Arc::clone(run);
-                scores.push(run.cumulative[tail.len() - 1] / tail.len() as f32);
-                next.push((tail.to_vec(), run));
-                continue;
-            }
-
-            // Complete matches were handled above; a partial match leaves at least one token
-            // for run_tail, using the furthest-agreeing previous or current candidate.
-            let previous = self
-                .resume
-                .iter()
-                .map(|(tokens, run)| {
-                    let agreed = tokens
-                        .iter()
-                        .zip(tail)
-                        .take_while(|(left, right)| left == right)
-                        .count();
-                    agreed.min(tail.len() - 1).min(run.hidden.len() / n_embd)
-                })
-                .enumerate()
-                .max_by_key(|(_, agreed)| *agreed);
-            let current = next
-                .iter()
-                .map(|(tokens, run)| {
-                    tokens
-                        .iter()
-                        .zip(tail)
-                        .take_while(|(left, right)| left == right)
-                        .count()
-                        .min(tail.len() - 1)
-                        .min(run.hidden.len() / n_embd)
-                })
-                .enumerate()
-                .max_by_key(|(_, agreed)| *agreed);
-            // Keep the previous-call source on ties, including its existing max_by_key tie rule.
-            let shared = match (previous, current) {
-                (old, Some((index, agreed))) if agreed > old.map_or(0, |(_, n)| n) => {
-                    Some((SourceKind::Current, index, agreed))
+        let root = &self.cached.as_ref().unwrap().1;
+        let limit = self.model.config.context - root.history.len();
+        let mut active: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(i, &text)| (i, text.char_indices(), None::<Arc<Prefix>>))
+            .collect();
+        let mut next = PrefixCache::default();
+        let mut scores = vec![f32::NEG_INFINITY; candidates.len()];
+        for depth in 1..=limit {
+            let mut texts = Vec::with_capacity(active.len());
+            active.retain_mut(|(i, chars, state)| {
+                let (start, ch) = chars.next().unwrap();
+                if chars.as_str().is_empty() || depth == limit {
+                    let parent = state.as_deref().unwrap_or(root);
+                    let token = self.model.index.get(&ch).copied().unwrap_or(UNK);
+                    scores[*i] =
+                        (parent.score + parent.last_distribution[token as usize]) / depth as f32;
+                    false
+                } else {
+                    texts.push(&candidates[*i][..start + ch.len_utf8()]);
+                    true
                 }
-                (Some((index, agreed)), _) => Some((SourceKind::Previous, index, agreed)),
-                _ => None,
-            };
-
-            let run = match shared {
-                Some((kind, index, agreed)) if agreed > 0 => {
-                    let source = match kind {
-                        SourceKind::Previous => &self.resume[index].1,
-                        SourceKind::Current => &next[index].1,
-                    };
-                    let cached = match resumed.iter().position(|(source_kind, old, taken, _, _)| {
-                        *source_kind == kind && *old == index && *taken == agreed
-                    }) {
-                        Some(cached) => cached,
-                        None => {
-                            let (from, carried) = source.resume(agreed, n_embd, &self.model);
-                            resumed.push((kind, index, agreed, from, carried));
-                            resumed.len() - 1
-                        }
-                    };
-                    let (_, _, _, from, carried) = &resumed[cached];
-                    let rest = self.model.run_tail(from, &tail[agreed..]);
-                    source.joined(agreed, n_embd, *carried, rest)
-                }
-                _ => self.model.run_tail(prefix, tail),
-            };
-            let total = run.cumulative[run.cumulative.len() - 1];
-            scores.push(total / tail.len() as f32);
-            next.push((tail.to_vec(), Arc::new(run)));
+            });
+            if active.is_empty() {
+                break;
+            }
+            let branches: Vec<_> = active
+                .iter()
+                .zip(texts)
+                .map(|((_, _, state), text)| (state.as_deref().unwrap_or(root), text))
+                .collect();
+            let states = self.advance(&branches, &mut next, &mut still_current)?;
+            for ((_, _, state), prefix) in active.iter_mut().zip(states) {
+                *state = Some(prefix);
+            }
         }
-        self.resume = next;
-        self.ranked_len = self.resume.len();
-        scores
+        self.ranked = next;
+        Some(scores)
     }
 }
 
@@ -1374,19 +1146,6 @@ fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], width: usize) -> Vec<f32>
     out
 }
 
-fn split_qkv(qkv: &[f32], rows: usize, n_embd: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let mut q = vec![0.0; rows * n_embd];
-    let mut k = vec![0.0; rows * n_embd];
-    let mut v = vec![0.0; rows * n_embd];
-    for row in 0..rows {
-        let source = &qkv[row * 3 * n_embd..(row + 1) * 3 * n_embd];
-        q[row * n_embd..(row + 1) * n_embd].copy_from_slice(&source[..n_embd]);
-        k[row * n_embd..(row + 1) * n_embd].copy_from_slice(&source[n_embd..2 * n_embd]);
-        v[row * n_embd..(row + 1) * n_embd].copy_from_slice(&source[2 * n_embd..]);
-    }
-    (q, k, v)
-}
-
 /// The exact GELU, matching `torch.nn.functional.gelu` with its default settings. The tanh
 /// approximation is a different function and the model was not trained with it.
 fn gelu(x: f32) -> f32 {
@@ -1481,217 +1240,37 @@ mod tests {
     }
 
     #[test]
-    fn constrained_steps_match_full_tail_and_reject_unknown_characters() {
-        let mut scorer = reranker();
-        let (prepared, root) = scorer.prefix("昨天", 3).unwrap();
-        let model = prepared.model();
-        assert!(model.next_log_probability(root, '\u{10ffff}').is_none());
-        assert!(model.advance(&[(root, '\u{10ffff}')]).is_none());
-        let first = model.advance(&[(root, '我')]).unwrap().remove(0);
-        let second = model.advance(&[(&first, '今')]).unwrap().remove(0);
-        let actual = model.next_log_probability(root, '我').unwrap()
-            + model.next_log_probability(&first, '今').unwrap()
-            + model.next_log_probability(&second, '天').unwrap();
-        let expected = model.score_tail(root, &model.encode("我今天"));
-        assert!((actual - expected).abs() <= 1e-5);
-        assert!(scorer.prefix("", scorer.model().context_length()).is_err());
-    }
-
-    #[test]
-    fn search_parents_feed_ranking_and_expire_after_a_skipped_decision() {
-        fn parent(scorer: &mut super::Reranker, context: &str, reserve: usize) -> super::Prefix {
-            let (prepared, root) = scorer.prefix(context, reserve).unwrap();
-            let first = prepared.model().advance(&[(root, '我')]).unwrap().remove(0);
-            prepared
-                .model()
-                .advance(&[(&first, '们')])
-                .unwrap()
-                .remove(0)
-        }
-        let mut scorer = reranker();
-        let candidates = ["我们去", "我们来", "我来"];
-        let expected = reranker().log_probabilities("昨天", &candidates);
-        scorer.log_probabilities("昨天", &["今天去", "明天来"]);
-        let ranked = scorer.resume.len();
-        let seed = parent(&mut scorer, "昨天", 3);
-        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
-        assert_eq!(scorer.resume.len(), ranked + 1);
-        // A protected/neutral frame never scores. Starting another search must drop its seeds.
-        let seed = parent(&mut scorer, "昨天", 3);
-        assert_eq!(scorer.resume.len(), ranked);
-        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
-        let actual = scorer.log_probabilities("昨天", &candidates);
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() <= 1e-5);
-        }
-        assert_eq!(scorer.resume.len(), candidates.len());
-        assert_eq!(scorer.ranked_len, candidates.len());
-
-        let seed = {
-            let (prepared, _) = scorer.prefix("昨天", 4).unwrap();
-            let reused = prepared.reuse_prefix("我们").unwrap();
-            prepared
-                .model()
-                .advance(&[(&reused, '一')])
-                .unwrap()
-                .remove(0)
-        };
-        scorer.retain_search_prefixes(vec![("我们一".into(), seed.into())], vec![]);
-        let candidates = ["我们一起", "我们一同"];
-        let actual = scorer.log_probabilities("昨天", &candidates);
-        let expected = reranker().log_probabilities("昨天", &candidates);
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() <= 1e-5);
-        }
-
-        // Reserving a different output length near the window edge changes the effective root.
-        let context = "昨天".repeat(40);
-        let seed = parent(&mut scorer, &context, 5);
-        scorer.retain_search_prefixes(vec![("我们".into(), seed.into())], vec![]);
-        let actual = scorer.log_probabilities(&context, &candidates);
-        let expected = reranker().log_probabilities(&context, &candidates);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn search_reuses_only_the_matching_root_and_character_prefix() {
-        let mut scorer = reranker();
-        scorer.log_probabilities("昨天", &["我今天去上班", "我今天去工作"]);
-        let (prepared, root) = scorer.prefix("昨天", 8).unwrap();
-        let model = prepared.model();
-        assert!(prepared.reuse_prefix("我们").is_none());
-        let bits = |rows: &[Vec<f32>]| {
-            rows.iter()
-                .map(|row| row.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
-        };
-        assert!(prepared.reuse_prefix("我今天去上班").is_none());
-        for text in ["我", "我今", "我今天"] {
-            let reused = prepared.reuse_prefix(text).unwrap();
-            let mut fresh = None;
-            for character in text.chars() {
-                let parent = fresh.as_ref().unwrap_or(root);
-                fresh = Some(model.advance(&[(parent, character)]).unwrap().remove(0));
-            }
-            let fresh = fresh.unwrap();
-            assert_eq!(reused.length, fresh.length);
-            assert_eq!(bits(&reused.keys), bits(&fresh.keys));
-            assert_eq!(bits(&reused.values), bits(&fresh.values));
-            assert_eq!(
-                reused
-                    .last_distribution
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>(),
-                fresh
-                    .last_distribution
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>()
-            );
-        }
-        let opening = model.advance(&[(root, '你')]).unwrap().pop().unwrap();
-        let next = model.next_log_probability(&opening, '好');
-        scorer.retain_search_prefixes(vec![], vec![("你".into(), opening.into())]);
-        scorer.log_probabilities("昨天", &["我们", "我来"]);
-        let (prepared, _) = scorer.prefix("昨天", 8).unwrap();
-        assert_eq!(
-            prepared
-                .model()
-                .next_log_probability(&prepared.reuse_prefix("你").unwrap(), '好'),
-            next
-        );
-        let (prepared, _) = scorer.prefix("前天", 8).unwrap();
-        assert!(prepared.reuse_prefix("你").is_none());
-        assert!(prepared.reuse_prefix("我").is_none());
-
-        let context = "昨天".repeat(40);
-        scorer.log_probabilities(&context, &["我今天去上班"]);
-        let (prepared, _) = scorer.prefix(&context, 3).unwrap();
-        assert!(
-            prepared.reuse_prefix("我").is_none(),
-            "different window must drop old runs"
-        );
-    }
-
-    #[test]
-    fn a_scored_last_token_is_advanced_before_becoming_a_search_parent() {
-        let mut scorer = reranker();
-        let candidates = ["我们", "我们去", "我们来", "我们"];
-        let expected = reranker().log_probabilities("昨天", &candidates);
-        let actual = scorer.log_probabilities("昨天", &candidates);
-        assert_eq!(actual, expected);
-        // Retain only the short complete score, whose last character has no state.
-        scorer.log_probabilities("昨天", &["我们"]);
-        let parent = {
-            let (prepared, _) = scorer.prefix("昨天", 3).unwrap();
-            assert!(prepared.reuse_prefix("我们").is_none());
-            let first = prepared.reuse_prefix("我").unwrap();
-            prepared
-                .model()
-                .advance(&[(&first, '们')])
-                .unwrap()
-                .remove(0)
-        };
-        scorer.retain_search_prefixes(vec![("我们".into(), parent.into())], vec![]);
-        let candidates = ["我们去", "我们来"];
-        let actual = scorer.log_probabilities("昨天", &candidates);
-        let expected = reranker().log_probabilities("昨天", &candidates);
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() <= 1e-5);
-        }
-    }
-
-    #[test]
     fn independent_branches_keep_single_step_bits() {
         let mut scorer = reranker();
         let (prepared, root) = scorer.prefix("昨天", 6).unwrap();
         let model = prepared.model();
-        let parents = model
-            .advance(&[(root, '我'), (root, '今'), (root, '天')])
-            .unwrap();
+        assert!(model.next_log_probability(root, '\u{10ffff}').is_none());
+        let token = |c| model.index[&c];
+        let parents = model.advance(&[
+            (root, token('我')),
+            (root, token('今')),
+            (root, token('天')),
+        ]);
         // Different lengths and repeated parents expose accidental cross-branch attention.
         let branches = [
-            (root, '他'),
-            (&parents[0], '们'),
-            (&parents[1], '天'),
-            (&parents[0], '今'),
-            (&parents[2], '气'),
+            (root, token('他')),
+            (&parents[0], token('们')),
+            (&parents[1], token('天')),
+            (&parents[0], token('今')),
+            (&parents[2], token('气')),
         ];
-        let actual = model.advance(&branches).unwrap();
-        for ((prefix, character), actual) in branches.iter().zip(actual) {
-            let expected = model.advance(&[(prefix, *character)]).unwrap().remove(0);
-            assert_eq!(actual.length, prefix.length + 1);
-            for (actual, expected) in [
-                (&actual.keys, &expected.keys),
-                (&actual.values, &expected.values),
-            ] {
-                assert_eq!(
-                    actual
-                        .iter()
-                        .flatten()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>(),
-                    expected
-                        .iter()
-                        .flatten()
-                        .map(|x| x.to_bits())
-                        .collect::<Vec<_>>()
-                );
+        let actual = model.advance(&branches);
+        for ((prefix, token), actual) in branches.iter().zip(actual) {
+            let expected = model.advance(&[(prefix, *token)]).remove(0);
+            assert_eq!(actual.history.len(), prefix.history.len() + 1);
+            assert_eq!(actual.history, expected.history);
+            for (token, parent) in actual.history.iter().zip(&prefix.history) {
+                assert!(std::sync::Arc::ptr_eq(token, parent));
             }
-            assert_eq!(
-                actual
-                    .last_distribution
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>(),
-                expected
-                    .last_distribution
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .collect::<Vec<_>>()
-            );
+            assert_eq!(actual.last_distribution, expected.last_distribution);
+            assert_eq!(actual.score.to_bits(), expected.score.to_bits());
         }
+        assert!(scorer.prefix("", scorer.model().context_length()).is_err());
     }
 
     #[test]
@@ -1809,234 +1388,116 @@ mod tests {
     }
 
     #[test]
-    fn tail_cumulative_matches_serial_distributions_bit_for_bit() {
-        let scorer = reranker();
-        let model = scorer.model();
-        let tokens = model.encode("我今天去上班回来");
-        let characters: Vec<_> = "我今天去上班回来".chars().collect();
-        for context in ["", "昨天", "医生调整了药物的"] {
-            let prefix = model.run_prefix(&model.prefix_tokens(context, tokens.len()));
-            for length in 1..=tokens.len() {
-                let tail = &tokens[..length];
-                let run = model.run_tail(&prefix, tail);
-                assert_eq!(run.hidden.len(), (length - 1) * model.config.n_embd);
-                assert_eq!(run.cumulative.len(), length);
-                let mut expected = 0.0;
-                let mut state = None;
-                for (step, &token) in tail.iter().enumerate() {
-                    let parent = state.as_ref().unwrap_or(&prefix);
-                    expected += parent.last_distribution[token as usize];
-                    assert_eq!(
-                        run.cumulative[step].to_bits(),
-                        expected.to_bits(),
-                        "context={context:?}, length={length}, step={step}"
-                    );
-                    if step + 1 < length {
-                        state = Some(
-                            model
-                                .advance(&[(parent, characters[step])])
-                                .unwrap()
-                                .remove(0),
-                        );
-                    }
-                }
-                let expected_state = state.as_ref().unwrap_or(&prefix);
-                assert_eq!(expected_state.length, prefix.length + length - 1);
-                assert_eq!(
-                    run.last_distribution
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>(),
-                    expected_state
-                        .last_distribution
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>()
-                );
-                if let Some(row) = run.hidden.chunks_exact(model.config.n_embd).last() {
-                    let token = *tail.last().unwrap();
-                    assert_eq!(
-                        model.log_probability(row, token).to_bits(),
-                        run.last_distribution[token as usize].to_bits()
-                    );
-                }
-                for (actual, expected) in [
-                    (&run.keys, &expected_state.keys),
-                    (&run.values, &expected_state.values),
-                ] {
-                    assert_eq!(
-                        actual
-                            .iter()
-                            .flatten()
-                            .map(|x| x.to_bits())
-                            .collect::<Vec<_>>(),
-                        expected
-                            .iter()
-                            .flatten()
-                            .map(|x| x.to_bits())
-                            .collect::<Vec<_>>()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn joined_runs_resume_at_the_actual_last_hidden_and_interior_positions() {
-        let scorer = reranker();
-        let model = scorer.model();
-        let n_embd = model.config.n_embd;
-        let original = model.encode("我今天去上班");
-        let prefix = model.run_prefix(&model.prefix_tokens("昨天", original.len()));
-        let run = model.run_tail(&prefix, &original);
-        for suffix in ["来", "回来了"] {
-            let (from, carried) = run.resume(3, n_embd, model);
-            let rest = model.run_tail(&from, &model.encode(suffix));
-            let joined = run.joined(3, n_embd, carried, rest);
-            let last = joined.hidden.len() / n_embd;
-            for taken in [1, 3, last] {
-                let (resumed, score) = joined.resume(taken, n_embd, model);
-                let expected =
-                    model.distribution(&joined.hidden[(taken - 1) * n_embd..taken * n_embd]);
-                assert_eq!(
-                    resumed
-                        .last_distribution
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>(),
-                    expected
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>(),
-                    "suffix={suffix}, taken={taken}"
-                );
-                assert_eq!(score.to_bits(), joined.cumulative[taken - 1].to_bits());
-                assert_eq!(resumed.length, joined.base + taken);
-                for (actual, expected) in resumed.keys.iter().zip(&joined.keys) {
-                    assert_eq!(actual, &expected[..(joined.base + taken) * n_embd]);
-                }
-                for (actual, expected) in resumed.values.iter().zip(&joined.values) {
-                    assert_eq!(actual, &expected[..(joined.base + taken) * n_embd]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn resumed_scores_keep_exact_bits() {
+    fn shared_prefixes_match_full_forwards_bit_for_bit() {
         let mut scorer = reranker();
-        let first = ["我今天去上班", "我今天去工作"];
-        let cold = scorer.log_probabilities("昨天", &first);
-        let extended = scorer.log_probabilities("昨天", &["我今天去上班了", "我今天去工作"]);
-        assert_eq!(cold[1].to_bits(), extended[1].to_bits());
-        let mut again = reranker();
-        let forward = again.log_probabilities("昨天", &first);
-        let backward = again.log_probabilities("昨天", &["我今天去工作", "我今天去上班"]);
-        assert_eq!(forward[0].to_bits(), backward[1].to_bits());
-        assert_eq!(forward[1].to_bits(), backward[0].to_bits());
-    }
-
-    #[test]
-    fn single_characters_use_the_prefix_distribution_with_exact_score_bits() {
-        let mut scorer = reranker();
-        for context in ["", "医生调整了药物的", &"昨天".repeat(50)] {
-            for candidates in [vec!["剂", "纸", "我"], vec!["我", "我们", "我今天", "剂"]]
-            {
-                let expected = scorer.model.score(context, &candidates);
-                let actual = scorer.log_probabilities(context, &candidates);
-                for ((text, actual), expected) in candidates.iter().zip(actual).zip(expected) {
-                    if text.chars().count() == 1 {
-                        assert_eq!(actual.to_bits(), expected.to_bits());
-                    }
-                }
-                assert!(scorer.resume.iter().all(|(tail, _)| tail.len() > 1));
+        for context in ["昨天", "", "医生调整了药物的", &"昨天".repeat(40)] {
+            for candidates in [
+                &["我今天去上班", "我今天去上班了", "我今天去工作"][..],
+                &["我今天去工作", "我今天去上班", "我们", "我今", "我们"],
+                &["", "我", "今天", "我今天", "今天去工作", "剂"],
+                &["我", "今"],
+                &["我今天去上班", "今天", "我"],
+            ] {
+                let expected = scorer.model.score(context, candidates);
+                let actual = scorer
+                    .log_probabilities(context, candidates, || true)
+                    .unwrap();
+                assert_eq!(
+                    actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
             }
         }
-        scorer.log_probabilities("昨天", &["我", "今"]);
-        assert!(scorer.resume.is_empty());
-        let candidates = ["我今天", "今天", "我"];
-        let mut fresh = super::Reranker::new(std::sync::Arc::clone(&scorer.model));
-        let expected = fresh.log_probabilities("昨天", &candidates);
-        let actual = scorer.log_probabilities("昨天", &candidates);
         assert_eq!(
-            actual
-                .iter()
-                .map(|score| score.to_bits())
-                .collect::<Vec<_>>(),
-            expected
-                .iter()
-                .map(|score| score.to_bits())
-                .collect::<Vec<_>>()
+            scorer.log_probabilities("", &[""], || true).unwrap(),
+            vec![f32::NEG_INFINITY]
+        );
+        assert!(scorer.ranked.states.is_empty());
+    }
+
+    #[test]
+    fn search_and_ranking_reuse_only_advanced_states_under_a_matching_root() {
+        use std::sync::Arc;
+        let mut scorer = reranker();
+        scorer
+            .log_probabilities("昨天", &["我们", "我们来", "我们去"], || true)
+            .unwrap();
+        let known = scorer.ranked.states["我们"].clone();
+        assert!(!scorer.ranked.states.contains_key("我们去"));
+        let mut cache = super::PrefixCache::default();
+        let (prepared, root) = scorer.prefix("昨天", 4).unwrap();
+        let parents = prepared
+            .advance(
+                &[(root, "我"), (root, "你"), (root, "我")],
+                &mut cache,
+                || true,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&parents[0], &parents[2]));
+        let branches = prepared
+            .advance(
+                &[(&parents[0], "我们"), (&parents[1], "你们")],
+                &mut cache,
+                || true,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&known, &branches[0]));
+        scorer.retain_search_prefixes(cache);
+        scorer
+            .log_probabilities("昨天", &["我们去", "你们去"], || true)
+            .unwrap();
+        assert!(Arc::ptr_eq(&scorer.ranked.states["你们"], &branches[1]));
+        scorer
+            .log_probabilities("昨天", &["今天", "明天"], || true)
+            .unwrap();
+        assert_eq!(scorer.ranked.states.len(), 2);
+        assert!(scorer.search.states.contains_key("你们"));
+        scorer.prefix("今天", 4).unwrap();
+        assert!(scorer.search.states.is_empty());
+        assert!(scorer.ranked.states.is_empty());
+
+        let context = "昨天".repeat(40);
+        scorer
+            .log_probabilities(&context, &["今天去上班"], || true)
+            .unwrap();
+        scorer.prefix(&context, 3).unwrap();
+        assert!(scorer.ranked.states.is_empty());
+        let candidates = ["我们去", "我们来"];
+        assert_eq!(
+            scorer
+                .log_probabilities(&context, &candidates, || true)
+                .unwrap(),
+            scorer.model.score(&context, &candidates)
         );
     }
 
     #[test]
-    fn resume_cache_retains_only_previous_call() {
+    fn interrupted_ranking_keeps_the_last_complete_pass() {
         let mut scorer = reranker();
-        let candidates = ["我今天去上班", "我今天去上班了", "我今天去工作"];
-        scorer.log_probabilities("昨天", &candidates);
-        assert_eq!(scorer.resume.len(), candidates.len());
-        scorer.log_probabilities("昨天", &["今天", "明天"]);
-        assert_eq!(scorer.resume.len(), 2);
-        let after = scorer.log_probabilities("昨天", &candidates);
-        let mut fresh = super::Reranker::new(std::sync::Arc::clone(&scorer.model));
-        assert_eq!(after, fresh.log_probabilities("昨天", &candidates));
-    }
-
-    #[test]
-    fn changed_effective_prefix_invalidates_resume_state() {
-        let mut scorer = reranker();
-        let candidates = ["今天", "明天"];
-        scorer.log_probabilities("昨天", &candidates);
-        let changed = scorer.log_probabilities("我", &candidates);
-        let mut fresh = super::Reranker::new(std::sync::Arc::clone(&scorer.model));
-        assert_eq!(changed, fresh.log_probabilities("我", &candidates));
-        assert_eq!(scorer.resume.len(), 2);
-    }
-
-    #[test]
-    fn shared_candidate_branches_match_independent_runs() {
-        let scorer = reranker();
-        // Cold reuse, a previous short prefix beaten by a current longer one, and a
-        // previous longer prefix or tie retained while current candidates branch.
-        for (previous, candidates) in [
-            (
-                vec![],
-                vec!["我今天去上班", "我今天去上班了", "我今天去工作"],
-            ),
-            (vec!["我今"], vec!["我今天去上班", "我今天去上班了"]),
-            (vec!["我今天去上班"], vec!["我今天去工作", "我今天去上班了"]),
-            (vec!["我今天去上班"], vec!["我今天去上课", "我今天去工作"]),
-            (
-                vec!["我今天去上班", "我今天去工作"],
-                vec!["我今天去工作", "我今天去上班", "我今天去上班了"],
-            ),
-            (vec![], vec!["我今天", "我今天", "我今", "", "我"]),
-        ] {
-            let mut scorer = super::Reranker::new(std::sync::Arc::clone(&scorer.model));
-            if !previous.is_empty() {
-                scorer.log_probabilities("昨天", &previous);
-            }
-            let actual = scorer.log_probabilities("昨天", &candidates);
-            let expected = scorer.model.score("昨天", &candidates);
-            for (a, b) in actual.iter().zip(&expected) {
-                if b.is_finite() {
-                    assert!((a - b).abs() <= 0.000_01, "{a} != {b}");
-                } else {
-                    assert_eq!(a, b);
-                }
-            }
-            assert_eq!(
-                scorer.resume.len(),
-                candidates.iter().filter(|t| t.chars().count() > 1).count()
-            );
-        }
-        let mut scorer = super::Reranker::new(std::sync::Arc::clone(&scorer.model));
+        scorer
+            .log_probabilities("昨天", &["我去"], || true)
+            .unwrap();
+        let previous = scorer.ranked.states["我"].clone();
+        let candidates = ["今天", "明天", "每天", "全天", "阴天", "晴天"];
+        let mut batches = 0;
+        assert!(scorer
+            .log_probabilities("昨天", &candidates, || {
+                batches += 1;
+                batches == 1
+            })
+            .is_none());
+        assert_eq!(batches, 2);
+        assert!(std::sync::Arc::ptr_eq(
+            &previous,
+            &scorer.ranked.states["我"]
+        ));
+        assert_eq!(scorer.ranked.states.len(), 1);
         assert_eq!(
-            scorer.log_probabilities("", &["", "我"])[0],
-            f32::NEG_INFINITY
+            scorer
+                .log_probabilities("昨天", &candidates, || true)
+                .unwrap(),
+            scorer.model.score("昨天", &candidates)
         );
-        assert_eq!(scorer.log_probabilities("", &[""]), vec![f32::NEG_INFINITY]);
     }
 
     #[test]

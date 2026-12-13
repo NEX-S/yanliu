@@ -326,7 +326,7 @@ impl Learning {
                 })
                 .collect();
             // A recorded full choice participates as a User candidate on the next ranking.
-            let (scores, scale) = crate::model::fuse_scores(
+            let (scores, _, margin) = crate::model::fuse_scores(
                 candidates,
                 context,
                 prior,
@@ -360,9 +360,7 @@ impl Learning {
             let slope: f32 = direction.iter().zip(&change).map(|(d, q)| d * q).sum();
             let norm_direction: f32 = direction.iter().map(|value| value * value).sum();
             let norm_context: f32 = change.iter().map(|value| value * value).sum();
-            let loss = (crate::model::PROMOTION_MARGIN / scale + rival.total
-                - scores[selected_row].total)
-                .max(0.0);
+            let loss = (margin + rival.total - scores[selected_row].total).max(0.0);
             if loss == 0.0 || slope <= 0.0 || norm_context == 0.0 {
                 None
             } else {

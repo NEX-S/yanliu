@@ -48,6 +48,17 @@ pub struct Candidate {
     pub score: f32,
 }
 
+impl Candidate {
+    /// A completion can consume every input byte but still contain untyped text.
+    pub fn converts(&self, input: &str) -> bool {
+        self.consumed == input.len() && self.source != CandidateSource::Completion
+    }
+
+    pub(crate) fn competes_with(&self, leader: &Self, input: &str) -> bool {
+        self.converts(input) && self.source.is_correction() == leader.source.is_correction()
+    }
+}
+
 pub const MAX_INPUT_BYTES: usize = 128;
 const BEAM: usize = 12;
 const FULL_LIMIT: usize = 24;
@@ -458,12 +469,10 @@ impl Decoder {
     pub(crate) fn browse(&self, raw: &str, candidates: &mut Vec<Candidate>) {
         let Some(input) = scan_input(raw) else { return };
         let mut append_word = |entry: Entry<'_>| {
-            if !candidates.iter().any(|c| {
-                c.text == entry.text
-                    && c.consumed == raw.len()
-                    && c.source != CandidateSource::Completion
-                    && !c.source.is_correction()
-            }) {
+            if !candidates
+                .iter()
+                .any(|c| c.text == entry.text && c.converts(raw) && !c.source.is_correction())
+            {
                 candidates.push(Candidate {
                     text: entry.text.to_owned(),
                     consumed: raw.len(),
@@ -696,8 +705,11 @@ fn abbreviation_matches(entry: &Entry<'_>, pieces: &[(&str, bool)]) -> bool {
                 }
             })
 }
+fn entry_prior(entry: &Entry<'_>) -> f32 {
+    (entry.weight + 1.0).ln() / 14.0
+}
 fn extended_score(parent_score: f32, entry: &Entry<'_>, completion: bool) -> f32 {
-    parent_score + (entry.weight + 1.0).ln() / 14.0 - 2.0 - if completion { 0.8 } else { 0.0 }
+    parent_score + entry_prior(entry) - 2.0 - if completion { 0.8 } else { 0.0 }
 }
 fn ranks_before(a: &State, b: &State) -> bool {
     b.score

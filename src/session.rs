@@ -242,40 +242,6 @@ impl Session {
             false
         }
     }
-    fn apply_promotion(&mut self, index: usize, source_order: &mut [usize]) {
-        let preferred = &self.candidates[index];
-        let raw_len = self.input.len();
-        let contextual = self.learning.as_ref().is_some_and(|l| l.contextual());
-        let protected = |candidate: &Candidate| {
-            candidate.source == CandidateSource::Completion
-                || (!contextual && candidate.source == CandidateSource::User)
-        };
-        if self
-            .candidates
-            .iter()
-            .any(|c| c.consumed == raw_len && c.source.is_correction())
-        {
-            if preferred.consumed != raw_len || protected(preferred) {
-                return;
-            }
-            let correction = preferred.source.is_correction();
-            let mut slot = index;
-            for previous in (0..index).rev() {
-                let candidate = &self.candidates[previous];
-                if candidate.consumed == raw_len
-                    && !protected(candidate)
-                    && candidate.source.is_correction() == correction
-                {
-                    self.candidates.swap(previous, slot);
-                    source_order.swap(previous, slot);
-                    slot = previous;
-                }
-            }
-        } else {
-            self.candidates[..=index].rotate_right(1);
-            source_order[..=index].rotate_right(1);
-        }
-    }
     /// Apply original-menu indices without changing input or advancing its revision.
     /// Returns whether the menu changed, or `None` for a stale revision.
     /// The leader decision is separate from ordering the remaining scored slots.
@@ -289,18 +255,42 @@ impl Session {
             return None;
         }
         let previous = std::mem::replace(&mut self.candidates, candidates);
+        if promotion.index.is_none() && promotion.order.is_empty() && !promotion.feedback {
+            self.feedback = None;
+            return Some(self.candidates != previous);
+        }
+        let contextual = self.learning.as_ref().is_some_and(|l| l.contextual());
+        let has_correction = self
+            .candidates
+            .iter()
+            .any(|c| c.converts(&self.input) && c.source.is_correction());
+        let movable =
+            |c: &Candidate| !has_correction || contextual || c.source != CandidateSource::User;
         // Scores still address the original menu after the leader has moved.
         let mut source_order: Vec<_> = (0..self.candidates.len()).collect();
         let order = &promotion.order;
         if let Some(index) = promotion.index {
-            self.apply_promotion(index, &mut source_order);
+            let preferred = &self.candidates[index];
+            if !has_correction {
+                self.candidates[..=index].rotate_right(1);
+                source_order[..=index].rotate_right(1);
+            } else if preferred.converts(&self.input) && movable(preferred) {
+                // Keep corrections in their own slots, even when the top choice changes.
+                let mut slot = index;
+                for previous in (0..index).rev() {
+                    let candidate = &self.candidates[previous];
+                    if movable(candidate)
+                        && candidate.competes_with(&self.candidates[slot], &self.input)
+                    {
+                        self.candidates.swap(previous, slot);
+                        source_order.swap(previous, slot);
+                        slot = previous;
+                    }
+                }
+            }
         }
         if !order.is_empty() {
-            let contextual = self.learning.as_ref().is_some_and(|l| l.contextual());
-            let correction = self.candidates[0].source.is_correction();
-            let has_correction = self.candidates.iter().any(|candidate| {
-                candidate.consumed == self.input.len() && candidate.source.is_correction()
-            });
+            let leader = &self.candidates[0];
             let mut positions = vec![None; source_order.len()];
             let slots: Vec<_> = self
                 .candidates
@@ -309,12 +299,8 @@ impl Session {
                 .filter_map(|(position, candidate)| {
                     if position > 0
                         && order.contains(&source_order[position])
-                        && candidate.consumed == self.input.len()
-                        && candidate.source != CandidateSource::Completion
-                        && candidate.source.is_correction() == correction
-                        && (contextual
-                            || !has_correction
-                            || candidate.source != CandidateSource::User)
+                        && candidate.competes_with(leader, &self.input)
+                        && movable(candidate)
                     {
                         positions[source_order[position]] = Some(position);
                         Some(position)
@@ -336,12 +322,7 @@ impl Session {
                 positions[displaced] = Some(current);
             }
         }
-        self.feedback = (promotion.feedback
-            && self
-                .learning
-                .as_ref()
-                .is_some_and(|learning| learning.contextual()))
-        .then(|| {
+        self.feedback = (promotion.feedback && contextual).then(|| {
             promotion
                 .scores
                 .iter()

@@ -73,19 +73,34 @@ impl Entry<'_> {
 struct Record {
     text_start: u32,
     key_start: u32,
-    key_end: u32,
-    ends: Range<u32>,
+    key_len: u16,
+    ends_len: u16,
+    ends_start: u32,
     weight: f32,
 }
 impl Record {
+    fn text<'a>(&self, strings: &'a str) -> &'a str {
+        &strings[self.text_start as usize..self.key_start as usize]
+    }
+    fn ends<'a>(&self, ends: &'a [u16]) -> &'a [u16] {
+        let start = self.ends_start as usize;
+        &ends[start..start + usize::from(self.ends_len)]
+    }
+    fn cmp_priority(&self, other: &Self, strings: &str) -> std::cmp::Ordering {
+        other
+            .weight
+            .total_cmp(&self.weight)
+            .then_with(|| self.text(strings).cmp(other.text(strings)))
+    }
     fn key<'a>(&self, strings: &'a str) -> &'a str {
-        &strings[self.key_start as usize..self.key_end as usize]
+        let start = self.key_start as usize;
+        &strings[start..start + usize::from(self.key_len)]
     }
     fn entry<'a>(&self, strings: &'a str, ends: &'a [u16]) -> Entry<'a> {
         Entry {
-            text: &strings[self.text_start as usize..self.key_start as usize],
+            text: self.text(strings),
             key: self.key(strings),
-            ends: &ends[self.ends.start as usize..self.ends.end as usize],
+            ends: self.ends(ends),
             weight: self.weight,
         }
     }
@@ -185,47 +200,27 @@ impl Dictionary {
         let strings = self.strings.as_str();
         let ends = self.ends.as_slice();
         self.entries.sort_unstable_by(|a, b| {
-            let (a, b) = (a.entry(strings, ends), b.entry(strings, ends));
-            a.key
-                .cmp(b.key)
-                .then_with(|| a.text.cmp(b.text))
-                .then_with(|| a.ends.cmp(b.ends))
+            a.key(strings)
+                .cmp(b.key(strings))
+                .then_with(|| a.text(strings).cmp(b.text(strings)))
+                .then_with(|| a.ends(ends).cmp(b.ends(ends)))
                 .then_with(|| b.weight.total_cmp(&a.weight))
         });
         self.entries.dedup_by(|a, b| {
-            let (a, b) = (a.entry(strings, ends), b.entry(strings, ends));
-            a.key == b.key && a.text == b.text && a.ends == b.ends
+            a.key(strings) == b.key(strings)
+                && a.text(strings) == b.text(strings)
+                && a.ends(ends) == b.ends(ends)
         });
         self.entries.sort_unstable_by(|a, b| {
-            let (a, b) = (a.entry(strings, ends), b.entry(strings, ends));
-            a.key
-                .cmp(b.key)
-                .then_with(|| b.weight.total_cmp(&a.weight))
-                .then_with(|| a.text.cmp(b.text))
+            a.key(strings)
+                .cmp(b.key(strings))
+                .then_with(|| a.cmp_priority(b, strings))
         });
         self.entries.shrink_to_fit();
         self.strings.shrink_to_fit();
         self.ends.shrink_to_fit();
-        let mut completions = Vec::new();
-        for (index, record) in self.entries.iter().enumerate() {
-            let entry = record.entry(&self.strings, &self.ends);
-            let last_start = entry.ends.iter().rev().nth(1).copied().unwrap_or(0);
-            for prefix_len in last_start + 1..*entry.ends.last().unwrap() {
-                completions.push(CompletionIndex {
-                    entry: index as u32,
-                    prefix_len,
-                });
-            }
-        }
-        completions.sort_unstable_by(|a, b| {
-            let a_entry = self.entry(a.entry);
-            let b_entry = self.entry(b.entry);
-            a_entry.key[..usize::from(a.prefix_len)]
-                .cmp(&b_entry.key[..usize::from(b.prefix_len)])
-                .then_with(|| b_entry.weight.total_cmp(&a_entry.weight))
-                .then_with(|| a_entry.text.cmp(b_entry.text))
-        });
-        completions.shrink_to_fit();
+        self.completions = self.build_completions();
+        self.abbrev = self.build_abbrev();
         let mut syllables = vec![SyllableNode::default()];
         for record in &self.entries {
             for syllable in record.entry(&self.strings, &self.ends).syllables() {
@@ -241,18 +236,78 @@ impl Dictionary {
                 syllables[node].done = true;
             }
         }
-        let mut abbrev: Vec<u32> = (0..self.entries.len() as u32).collect();
-        abbrev.sort_unstable_by(|&a, &b| {
-            let (a, b) = (self.entry(a), self.entry(b));
-            a.initials()
-                .cmp(b.initials())
-                .then_with(|| b.weight.total_cmp(&a.weight))
-                .then_with(|| a.text.cmp(b.text))
-        });
-        self.completions = completions;
-        self.abbrev = abbrev;
         self.syllables = syllables;
         Ok(self)
+    }
+    fn build_completions(&self) -> Vec<CompletionIndex> {
+        // Sorted keys introduce prefixes in lexical order. Reuse the shared
+        // ranks so sorting compares integers instead of rescanning strings.
+        let mut ranks = Vec::new();
+        let mut next_rank = 0u32;
+        let mut previous = "";
+        let mut prefixes = Vec::new();
+        for (index, record) in self.entries.iter().enumerate() {
+            let key = record.key(&self.strings);
+            let shared = key
+                .bytes()
+                .zip(previous.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            ranks.truncate(shared);
+            while ranks.len() < key.len() {
+                ranks.push(next_rank);
+                next_rank += 1;
+            }
+            previous = key;
+            let ends = record.ends(&self.ends);
+            let last_start = ends.iter().rev().nth(1).copied().unwrap_or(0);
+            for prefix_len in last_start + 1..record.key_len {
+                prefixes.push((
+                    ranks[usize::from(prefix_len) - 1],
+                    CompletionIndex {
+                        entry: index as u32,
+                        prefix_len,
+                    },
+                ));
+            }
+        }
+        prefixes.sort_unstable_by(|(x, a), (y, b)| {
+            x.cmp(y).then_with(|| {
+                let a = &self.entries[a.entry as usize];
+                let b = &self.entries[b.entry as usize];
+                a.cmp_priority(b, &self.strings)
+            })
+        });
+        let mut completions: Vec<_> = prefixes.into_iter().map(|(_, c)| c).collect();
+        completions.shrink_to_fit();
+        completions
+    }
+    fn build_abbrev(&self) -> Vec<u32> {
+        let mut keys: Vec<_> = (0..self.entries.len() as u32)
+            .map(|index| {
+                let entry = self.entry(index);
+                let mut initials = entry.initials();
+                // Zero padding sorts a shorter abbreviation ahead of its extensions.
+                let prefix =
+                    u32::from_be_bytes(std::array::from_fn(|_| initials.next().unwrap_or(0)));
+                (prefix, index)
+            })
+            .collect();
+        keys.sort_unstable_by(|&(x, i), &(y, j)| {
+            x.cmp(&y).then_with(|| {
+                let (a, b) = (&self.entries[i as usize], &self.entries[j as usize]);
+                if a.ends_len > 4 || b.ends_len > 4 {
+                    let order = self.entry(i).initials().cmp(self.entry(j).initials());
+                    if !order.is_eq() {
+                        return order;
+                    }
+                }
+                a.cmp_priority(b, &self.strings)
+            })
+        });
+        let mut abbrev: Vec<_> = keys.into_iter().map(|(_, i)| i).collect();
+        abbrev.shrink_to_fit();
+        abbrev
     }
     fn entry(&self, index: u32) -> Entry<'_> {
         self.entries[index as usize].entry(&self.strings, &self.ends)
@@ -299,10 +354,7 @@ impl Dictionary {
     }
     fn exact_prefix_rows(&self, range: Range<usize>, depth: usize) -> Rows<'_> {
         let rows = &self.entries[range];
-        self.rows(
-            &rows[..rows
-                .partition_point(|entry| (entry.key_end - entry.key_start) as usize == depth)],
-        )
+        self.rows(&rows[..rows.partition_point(|entry| usize::from(entry.key_len) == depth)])
     }
     /// Visit every exact raw prefix reachable by inserting one lowercase byte.
     /// For 24 letters: at most 8474 range transitions and 8424 exact buckets.
@@ -477,7 +529,7 @@ fn read(
                 ));
             }
             dictionary.strings.truncate(record.text_start as usize);
-            dictionary.ends.truncate(record.ends.start as usize);
+            dictionary.ends.truncate(record.ends_start as usize);
             continue;
         }
         if table == Table::User && entry.key.len() > USER_MAX_KEY_BYTES {
@@ -526,23 +578,20 @@ fn parse_row(row: &str, strings: &mut String, ends: &mut Vec<u16>) -> Result<Rec
     let text_start = string_end(strings.len(), 0)?;
     let key_start = string_end(strings.len(), text.len())?;
     strings.push_str(text);
-    let ends_start = u32::try_from(ends.len())
-        .map_err(|_| "dictionary syllable pool exceeds 4294967295 elements")?;
-    let mut ends_end = ends_start;
+    // Each syllable contributes at least one key byte, so the checked string
+    // pool and key lengths also bound the syllable offset and count.
+    let ends_start = ends.len() as u32;
+    let mut key_len = 0;
     for syllable in pinyin.split_whitespace() {
         if !syllable.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return Err(format!("invalid pinyin {syllable:?}"));
         }
         let key_end = string_end(strings.len(), syllable.len())?;
-        let end = u16::try_from(key_end - key_start).map_err(|_| "pinyin exceeds 65535 bytes")?;
-        ends_end = ends_end
-            .checked_add(1)
-            .ok_or("dictionary syllable pool exceeds 4294967295 elements")?;
+        key_len = u16::try_from(key_end - key_start).map_err(|_| "pinyin exceeds 65535 bytes")?;
         strings.push_str(syllable);
-        ends.push(end);
+        ends.push(key_len);
     }
-    let key_end = string_end(strings.len(), 0)?;
-    if text.is_empty() || key_end == key_start {
+    if text.is_empty() || key_len == 0 {
         return Err("empty text or pinyin".into());
     }
     let weight = match weight {
@@ -558,8 +607,9 @@ fn parse_row(row: &str, strings: &mut String, ends: &mut Vec<u16>) -> Result<Rec
     Ok(Record {
         text_start,
         key_start,
-        key_end,
-        ends: ends_start..ends_end,
+        key_len,
+        ends_start,
+        ends_len: (ends.len() - ends_start as usize) as u16,
         weight,
     })
 }
@@ -677,6 +727,31 @@ mod tests {
                 Err(DictionaryError::InvalidRow { line: 2, .. })
             ));
         }
+    }
+
+    #[test]
+    fn prefix_indexes_preserve_syllable_boundaries_and_full_initials() {
+        let dictionary = Dictionary::from_rime_reader(Cursor::new(
+            "...\n甲\ta b c de\t2\n乙\ta b c def\t3\n丙\ta b c d ef\t4\n丁\ta b c d fg\t5\n戊\ta b c de fg\t6\n",
+        )).unwrap();
+        let completed = |key: &str| {
+            dictionary
+                .completions(key)
+                .map(|e| e.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(completed("abcd"), ["乙", "甲"]);
+        assert_eq!(completed("abcde"), ["丙", "乙"]);
+        assert_eq!(completed("abcdef"), ["戊"]);
+        let abbreviated = |key: &[u8]| {
+            dictionary
+                .by_initials(key)
+                .map(|e| e.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(abbreviated(b"abcd"), ["乙", "甲"]);
+        assert_eq!(abbreviated(b"abcde"), ["丙"]);
+        assert_eq!(abbreviated(b"abcdf"), ["戊", "丁"]);
     }
 
     #[test]
