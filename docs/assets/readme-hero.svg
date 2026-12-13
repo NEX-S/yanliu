@@ -1,58 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="480" viewBox="0 0 1280 480" fill="none" role="img" aria-labelledby="title desc">
-  <title id="title">砚流 · Yanliu</title>
-  <desc id="desc">墨绿色背景与流线，砚流中文拼音输入法。右侧为 nihao 选出“你好”的输入示意，并非桌面截图。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="380" viewBox="0 0 1280 380" role="img" aria-labelledby="title desc">
+  <title id="title">砚流 Yanliu · 离线中文拼音输入法</title>
+  <desc id="desc">青山、江水和朱红的日出。一列高铁穿过山间长桥，背景是一幅横向展开的山水画。</desc>
   <defs>
-    <linearGradient id="ink" x1="0" y1="0" x2="1280" y2="480" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#102F2C"/>
-      <stop offset="1" stop-color="#081E20"/>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#e4eee8"/>
+      <stop offset=".6" stop-color="#fcf9ed"/>
+      <stop offset="1" stop-color="#e9ead4"/>
     </linearGradient>
-    <linearGradient id="flow" x1="650" y1="480" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#8BBBA3" stop-opacity="0"/>
-      <stop offset="0.55" stop-color="#8BBBA3" stop-opacity="0.26"/>
-      <stop offset="1" stop-color="#8BBBA3" stop-opacity="0.03"/>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop stop-color="#8fb3ac"/>
+      <stop offset="1" stop-color="#ebeee0"/>
     </linearGradient>
-    <filter id="shadow" x="-15%" y="-20%" width="130%" height="150%">
-      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#020E10" flood-opacity="0.28"/>
-    </filter>
+    <linearGradient id="ridge" x2="0" y2="1">
+      <stop stop-color="#396e69"/>
+      <stop offset=".88" stop-color="#b0c9ba"/>
+    </linearGradient>
+    <linearGradient id="river" x2=".3" y2="1">
+      <stop stop-color="#e3eddf"/>
+      <stop offset=".42" stop-color="#a1c6b9"/>
+      <stop offset="1" stop-color="#60958e"/>
+    </linearGradient>
+    <linearGradient id="pine" x2=".25" y2="1">
+      <stop stop-color="#447e72"/>
+      <stop offset="1" stop-color="#153f40"/>
+    </linearGradient>
+    <pattern id="piers" width="73" height="122" patternUnits="userSpaceOnUse" y="244">
+      <path fill="#3c6460" d="M0 0h27l-8 7-2 4v111h-7V11L8 7z"/>
+      <path fill="#85a195" d="M0 0h5l8 10v112h-3V11L8 7z"/>
+    </pattern>
+    <pattern id="car" width="109" height="20" patternUnits="userSpaceOnUse">
+      <path fill="#fffdf4" d="M1 2h107v17H1z"/>
+      <path fill="#244345" d="M0 5h109v7H0z"/>
+      <path stroke="#93b1ab" stroke-width=".9" d="M12 5v7m12-7v7m12-7v7m12-7v7m12-7v7m12-7v7m12-7v7m12-7v7"/>
+      <path fill="#cf5637" d="M0 14h109v2H0z"/>
+      <path fill="#3b5151" d="M0 3h2v16H0z"/>
+    </pattern>
+    <path id="fir" d="M0 0l-2 9 1-1-3 8 2-2-4 9 4-2-5 10 6-2v5h2v-5l6 2-5-10 4 2-4-9 2 2-3-8 1 1z"/>
+    <g id="grove">
+      <use xlink:href="#fir" transform="translate(0 7) scale(.8)"/>
+      <use xlink:href="#fir" x="9"/>
+      <use xlink:href="#fir" transform="translate(14 15) scale(.55)"/>
+      <use xlink:href="#fir" transform="translate(22 7) scale(.8)"/>
+    </g>
   </defs>
-  <rect width="1280" height="480" rx="20" fill="url(#ink)"/>
-  <g stroke="url(#flow)" stroke-width="1.2">
-    <path d="M550 480C600 290 757 457 845 278S1038 63 1280 92"/>
-    <path d="M580 480C630 290 787 457 875 278S1068 63 1310 92"/>
-    <path d="M610 480C660 290 817 457 905 278S1098 63 1340 92"/>
-    <path d="M640 480C690 290 847 457 935 278S1128 63 1370 92"/>
-    <path d="M670 480C720 290 877 457 965 278S1158 63 1400 92"/>
-    <path d="M700 480C750 290 907 457 995 278S1188 63 1430 92"/>
-    <path d="M730 480C780 290 937 457 1025 278S1218 63 1460 92"/>
-    <path d="M760 480C810 290 967 457 1055 278S1248 63 1490 92"/>
+
+  <path fill="url(#paper)" d="M0 0h1280v380H0z"/>
+  <circle cx="958" cy="113" r="61" fill="#e16849"/>
+  <path fill="#fdf9ed" opacity=".8" d="M757 114q77-7 146-1l42 3-79-1zm202 18 146-6 52 4-149 1z"/>
+  <path fill="url(#mist)" d="M246 325 387 284 471 240 513 231 542 206 577 197 618 157 629 162 663 141 680 142 722 105 739 107 744 100 761 107 782 127 805 136 830 163 844 159 860 171 897 168 922 153 936 156 962 144 978 149 997 135 1010 137 1051 115 1109 107 1169 47 1186 53 1225 24 1241 27 1280 4V342H246z"/>
+  <path fill="#f8f8eb" opacity=".6" d="m521 206 194-7 97 5-120 2-65 10zm274-34 127-4 104 5-145 2z"/>
+  <path fill="url(#ridge)" d="M457 315q76-38 125-65l84-28 39-24 44-9 40 5 19-8 22 5 16-5 47 11 43-15 34-17 18 3 16-7 28-29 16-4 38-46 16-6 29 16 12-4 32 33 22 2 83 54v149z"/>
+  <path fill="#f0f2e2" opacity=".55" d="m803 221 136-10 95 3-51 5-120 4zm170-57 132-5-42 6z"/>
+  <path fill="#5b9182" d="m867 298 77-23 43-27 52-15 38-33 30-8 56-43 30-8 45-33 42-7v208z"/>
+  <path fill="url(#river)" d="M0 328q267-50 442-24t347-1l491-18v95H0z"/>
+  <path fill="#fcf9e8" d="m336 319 419-11 175-1-151 6-117 2-98 6zm82 18 236-8 124-3-194 12zm235 17 198-11-99 10zm157-33 159-5-62 4zm93-19 100-1-44 3z"/>
+  <path fill="#f7be88" d="m890 310 115-4-36 5zm-10 13 96-4-11 3zm32 7 55-2-29 3z"/>
+
+  <path fill="url(#piers)" d="M525 244h649v64H525z"/>
+  <path fill="#254849" d="M525 239h650v6H525z"/>
+  <path stroke="#fcfae8" stroke-width="1.5" d="M525 240h650"/>
+  <g transform="translate(592 220)">
+    <path fill="url(#car)" d="M0 0h327v20H0z"/>
+    <path fill="#fffdf4" d="M327 2h42q9 0 18 5l25 8q7 4 0 4h-85z"/>
+    <path fill="#203d40" d="M327 5h40q10 0 20 7h-60z"/>
+    <path fill="#cb5637" d="M327 14h55l28 3-83-1z"/>
+    <path fill="#34585a" d="M327 3h2v16h-2z"/>
   </g>
-  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
-    <circle cx="76" cy="65" r="4" fill="#9CC4A7"/>
-    <text x="94" y="71" fill="#A9C5B8" font-size="15" letter-spacing="3">YANLIU / CHINESE INPUT METHOD</text>
-    <text x="69" y="218" fill="#F3F0E5" font-family="'Noto Serif CJK SC', 'Songti SC', serif" font-size="116" font-weight="500" letter-spacing="14">砚流</text>
-    <rect x="361" y="124" width="36" height="43" rx="3" fill="#B85E49"/>
-    <text x="379" y="153" fill="#FFF4DE" text-anchor="middle" font-family="'Noto Serif CJK SC', serif" font-size="23">砚</text>
-    <text x="75" y="286" fill="#E2E8DA" font-size="31" font-weight="400" letter-spacing="2">给 GNOME 的中文输入法</text>
-    <text x="76" y="331" fill="#A4BCB2" font-size="18" letter-spacing="1">离线运行 · 本地词库 · 个人学习</text>
-    <path d="M76 390H112" stroke="#9CC4A7" stroke-width="2"/>
-    <text x="128" y="396" fill="#8EAEA3" font-size="14" letter-spacing="2">RUST / IBUS / GNOME · WAYLAND</text>
+
+  <path fill="url(#pine)" d="m0 273 33 7 27 15 54 10 49 14 95 10 92 23 80 28H0zM384 311l59-20 44-22 26-27 25-3 18-21 17-5 21-26 28-7 19-12 26 9 29 28 43 23 29 34 81 28 38 10-145 7z"/>
+  <path fill="#245957" d="m314 316 93-16 50-2 46-20 43-7 72-26 47 5 64 26 35 16 52 9-111 7z"/>
+  <path fill="#183f41" d="m0 312 74 15 79 6 119 31 104 16H0zM751 380l137-37 76-18 71-46 30-7 35-27 46-25 54-22 44-30 36-4v216z"/>
+  <path fill="#2e625b" d="m826 350 149-32 99-8 54-33 55-8 50-24 47-8v143H651z"/>
+  <g fill="#123638">
+    <use xlink:href="#grove" transform="translate(1017 310) scale(.85)"/>
+    <use xlink:href="#grove" x="1044" y="295"/>
+    <use xlink:href="#grove" transform="translate(1075 278) scale(1.4)"/>
+    <use xlink:href="#grove" x="1112" y="277"/>
+    <use xlink:href="#grove" transform="translate(1143 243) scale(1.8)"/>
+    <use xlink:href="#grove" transform="translate(1194 248) scale(1.35)"/>
+    <use xlink:href="#grove" transform="translate(1239 195) scale(2.3)"/>
+    <path d="M838 380q148-22 194-48l93-30 52-19 103-27v124z"/>
   </g>
-  <g filter="url(#shadow)">
-    <rect x="744" y="133" width="450" height="224" rx="18" fill="#F4F1E7"/>
-    <rect x="744.5" y="133.5" width="449" height="223" rx="17.5" stroke="#FFFFFF" stroke-opacity="0.5"/>
-  </g>
-  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
-    <text x="775" y="173" fill="#688075" font-size="13" letter-spacing="2">拼音输入</text>
-    <rect x="1104" y="151" width="60" height="27" rx="13.5" fill="#E6E7DA"/>
-    <text x="1134" y="169" fill="#6D7B6F" text-anchor="middle" font-size="12">示意</text>
-    <text x="776" y="227" fill="#193E37" font-family="'Noto Sans Mono', 'DejaVu Sans Mono', monospace" font-size="34" letter-spacing="1">nihao</text>
-    <path d="M890 201V234" stroke="#43826B" stroke-width="2"/>
-    <path d="M775 254H1163" stroke="#D8DFD2"/>
-    <rect x="770" y="274" width="163" height="57" rx="10" fill="#285848"/>
-    <text x="787" y="310" fill="#A8C7B6" font-size="18">1</text>
-    <text x="816" y="313" fill="#FFFDF3" font-size="29" font-weight="500">你好</text>
-    <text x="964" y="310" fill="#869487" font-size="18">2</text>
-    <text x="993" y="313" fill="#52695C" font-size="29">拟好</text>
-    <text x="1162" y="403" fill="#77978A" text-anchor="end" font-size="13" letter-spacing="2">OFFLINE BY DESIGN</text>
+
+  <g fill="#113d3b">
+    <text x="96" y="198" font-family="'Noto Serif CJK SC','Songti SC','STSong',serif" font-size="148" font-weight="700">砚流</text>
+    <rect x="406" y="85" width="41" height="48" rx="5" fill="#c44731"/>
+    <path stroke="#fff9e6" stroke-width="3.4" fill="none" d="M413 99h27v18h-27zm13-8v36"/>
+    <text x="109" y="253" font-family="Georgia,'Noto Serif',serif" font-size="36">YANLIU</text>
+    <path stroke="#699488" stroke-width="2" d="M274 240h34"/>
+    <text x="326" y="251" font-family="'Noto Sans CJK SC','Microsoft YaHei',sans-serif" font-size="27">离线拼音</text>
   </g>
 </svg>
