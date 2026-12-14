@@ -1,10 +1,12 @@
 use std::{
+    cmp::Ordering,
     collections::HashMap,
     fmt,
     fs::File,
     io::{self, BufRead, BufReader, Read},
     ops::Range,
     path::{Path, PathBuf},
+    thread,
 };
 
 #[derive(Debug)]
@@ -86,7 +88,7 @@ impl Record {
         let start = self.ends_start as usize;
         &ends[start..start + usize::from(self.ends_len)]
     }
-    fn cmp_priority(&self, other: &Self, strings: &str) -> std::cmp::Ordering {
+    fn cmp_priority(&self, other: &Self, strings: &str) -> Ordering {
         other
             .weight
             .total_cmp(&self.weight)
@@ -132,11 +134,31 @@ struct CompletionIndex {
     prefix_len: u16,
 }
 
-/// Sorted concatenated-pinyin index. Each lookup uses binary bounds rather than scanning the corpus.
+// Zero padding puts a short key before every extension of it.
+const PREFIX_STRIDES: [usize; 3] = [27 * 27, 27, 1];
+
+fn bucket(bytes: impl Iterator<Item = u8>) -> usize {
+    bytes
+        .zip(PREFIX_STRIDES)
+        .map(|(byte, stride)| usize::from(byte - b'a' + 1) * stride)
+        .sum()
+}
+
+fn equal_range<T>(rows: &[T], cmp: impl Fn(&T) -> Ordering) -> Range<usize> {
+    let start = rows.partition_point(|row| cmp(row).is_lt());
+    // Most spelling edits miss. Keep the insertion point for prefix queries.
+    if rows.get(start).is_none_or(|row| !cmp(row).is_eq()) {
+        return start..start;
+    }
+    start..rows.partition_point(|row| cmp(row).is_le())
+}
+
+/// Sorted concatenated-pinyin index, partitioned by the first three letters.
 #[derive(Debug)]
 pub struct Dictionary {
     browse: HashMap<String, Vec<char>>,
     entries: Vec<Record>,
+    bucket_starts: Vec<u32>,
     strings: String,
     ends: Vec<u16>,
     /// Prefixes ending inside a final syllable, so querying "n" never visits words beginning with "na".
@@ -156,6 +178,7 @@ impl Dictionary {
         Self {
             browse: HashMap::new(),
             entries: Vec::new(),
+            bucket_starts: Vec::new(),
             strings: String::new(),
             ends: Vec::new(),
             completions: Vec::new(),
@@ -211,16 +234,34 @@ impl Dictionary {
                 && a.text(strings) == b.text(strings)
                 && a.ends(ends) == b.ends(ends)
         });
+        // Corrections expose the first matching reading, even for a text/weight tie.
         self.entries.sort_unstable_by(|a, b| {
             a.key(strings)
                 .cmp(b.key(strings))
                 .then_with(|| a.cmp_priority(b, strings))
         });
+        for (i, row) in self.entries.iter().enumerate() {
+            let slot = bucket(row.key(strings).bytes());
+            self.bucket_starts.resize(slot + 1, i as u32);
+        }
+        self.bucket_starts
+            .resize(27 * 27 * 27 + 1, self.entries.len() as u32);
         self.entries.shrink_to_fit();
         self.strings.shrink_to_fit();
         self.ends.shrink_to_fit();
-        self.completions = self.build_completions();
-        self.abbrev = self.build_abbrev();
+        (self.completions, self.abbrev, self.syllables) = thread::scope(|scope| {
+            let abbrev = thread::Builder::new().spawn_scoped(scope, || self.build_abbrev())?;
+            let syllables =
+                thread::Builder::new().spawn_scoped(scope, || self.build_syllables())?;
+            Ok::<_, io::Error>((
+                self.build_completions(),
+                abbrev.join().unwrap(),
+                syllables.join().unwrap(),
+            ))
+        })?;
+        Ok(self)
+    }
+    fn build_syllables(&self) -> Vec<SyllableNode> {
         let mut syllables = vec![SyllableNode::default()];
         for record in &self.entries {
             for syllable in record.entry(&self.strings, &self.ends).syllables() {
@@ -236,49 +277,44 @@ impl Dictionary {
                 syllables[node].done = true;
             }
         }
-        self.syllables = syllables;
-        Ok(self)
+        syllables
     }
     fn build_completions(&self) -> Vec<CompletionIndex> {
-        // Sorted keys introduce prefixes in lexical order. Reuse the shared
-        // ranks so sorting compares integers instead of rescanning strings.
-        let mut ranks = Vec::new();
-        let mut next_rank = 0u32;
-        let mut previous = "";
-        let mut prefixes = Vec::new();
-        for (index, record) in self.entries.iter().enumerate() {
+        // In reverse lexical order each prefix follows all its extensions.
+        // Once the next key no longer shares it, the whole group is ready.
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        let mut completions = Vec::new();
+        for (index, record) in self.entries.iter().enumerate().rev() {
             let key = record.key(&self.strings);
-            let shared = key
-                .bytes()
-                .zip(previous.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            ranks.truncate(shared);
-            while ranks.len() < key.len() {
-                ranks.push(next_rank);
-                next_rank += 1;
+            while groups.len() < key.len() {
+                groups.push(Vec::new());
             }
-            previous = key;
             let ends = record.ends(&self.ends);
             let last_start = ends.iter().rev().nth(1).copied().unwrap_or(0);
-            for prefix_len in last_start + 1..record.key_len {
-                prefixes.push((
-                    ranks[usize::from(prefix_len) - 1],
-                    CompletionIndex {
-                        entry: index as u32,
-                        prefix_len,
-                    },
-                ));
+            for group in &mut groups[usize::from(last_start)..key.len() - 1] {
+                group.push(index as u32);
+            }
+
+            let next = self.entries[..index]
+                .last()
+                .map_or("", |r| r.key(&self.strings));
+            let shared = key
+                .bytes()
+                .zip(next.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            for len in (shared + 1..=key.len()).rev() {
+                let group = &mut groups[len - 1];
+                group.sort_unstable_by(|&a, &b| {
+                    self.entries[b as usize].cmp_priority(&self.entries[a as usize], &self.strings)
+                });
+                completions.extend(group.drain(..).map(|entry| CompletionIndex {
+                    entry,
+                    prefix_len: len as u16,
+                }));
             }
         }
-        prefixes.sort_unstable_by(|(x, a), (y, b)| {
-            x.cmp(y).then_with(|| {
-                let a = &self.entries[a.entry as usize];
-                let b = &self.entries[b.entry as usize];
-                a.cmp_priority(b, &self.strings)
-            })
-        });
-        let mut completions: Vec<_> = prefixes.into_iter().map(|(_, c)| c).collect();
+        completions.reverse();
         completions.shrink_to_fit();
         completions
     }
@@ -334,23 +370,35 @@ impl Dictionary {
         (self.rows(&self.entries[range]), is_prefix)
     }
     fn exact_range(&self, key: &str) -> Range<usize> {
-        let start = self.entries.partition_point(|e| e.key(&self.strings) < key);
-        let end = self
-            .entries
-            .partition_point(|e| e.key(&self.strings) <= key);
-        start..end
+        let parent = self.bucket_range(bucket(key.bytes()), 1);
+        if key.len() < PREFIX_STRIDES.len() {
+            return parent;
+        }
+        let range = equal_range(&self.entries[parent.clone()], |e| {
+            e.key(&self.strings).cmp(key)
+        });
+        parent.start + range.start..parent.start + range.end
+    }
+    fn bucket_range(&self, start: usize, width: usize) -> Range<usize> {
+        self.bucket_starts[start] as usize..self.bucket_starts[start + width] as usize
     }
     // Every row in parent shares the preceding depth bytes. Shorter exact keys
     // sort before extensions, so Option<byte> retains the existing key ordering.
     fn next_prefix_range(&self, parent: Range<usize>, depth: usize, byte: u8) -> Range<usize> {
-        let rows = &self.entries[parent.clone()];
-        let start = rows.partition_point(|entry| {
-            entry.key(&self.strings).as_bytes().get(depth).copied() < Some(byte)
+        if let Some(&width) = PREFIX_STRIDES.get(depth) {
+            let key = self.entries[parent.start].key(&self.strings);
+            let start = bucket(key.bytes().take(depth).chain([byte]));
+            return self.bucket_range(start, width);
+        }
+        let range = equal_range(&self.entries[parent.clone()], |entry| {
+            entry
+                .key(&self.strings)
+                .as_bytes()
+                .get(depth)
+                .copied()
+                .cmp(&Some(byte))
         });
-        let end = rows.partition_point(|entry| {
-            entry.key(&self.strings).as_bytes().get(depth).copied() <= Some(byte)
-        });
-        parent.start + start..parent.start + end
+        parent.start + range.start..parent.start + range.end
     }
     fn exact_prefix_rows(&self, range: Range<usize>, depth: usize) -> Rows<'_> {
         let rows = &self.entries[range];
@@ -396,16 +444,11 @@ impl Dictionary {
         }
     }
     pub(crate) fn completions(&self, prefix: &str) -> impl Iterator<Item = Entry<'_>> {
-        let key = |index: &CompletionIndex| {
-            &self.entries[index.entry as usize].key(&self.strings)[..usize::from(index.prefix_len)]
-        };
-        let start = self
-            .completions
-            .partition_point(|index| key(index) < prefix);
-        let end = self
-            .completions
-            .partition_point(|index| key(index) <= prefix);
-        self.completions[start..end]
+        let range = equal_range(&self.completions, |index| {
+            let key = self.entries[index.entry as usize].key(&self.strings);
+            key[..usize::from(index.prefix_len)].cmp(prefix)
+        });
+        self.completions[range]
             .iter()
             .map(|index| self.entry(index.entry))
     }
@@ -425,12 +468,10 @@ impl Dictionary {
         best
     }
     pub(crate) fn by_initials<'a>(&'a self, initials: &[u8]) -> impl Iterator<Item = Entry<'a>> {
-        let order = |&index: &u32| self.entry(index).initials().cmp(initials.iter().copied());
-        let start = self.abbrev.partition_point(|index| order(index).is_lt());
-        let end = self.abbrev.partition_point(|index| order(index).is_le());
-        self.abbrev[start..end]
-            .iter()
-            .map(|&index| self.entry(index))
+        let range = equal_range(&self.abbrev, |&index| {
+            self.entry(index).initials().cmp(initials.iter().copied())
+        });
+        self.abbrev[range].iter().map(|&index| self.entry(index))
     }
 }
 
@@ -467,7 +508,7 @@ fn read_file(
                 )
                 .into());
             }
-            return read(BufReader::new(bytes.as_slice()), table, dictionary);
+            return read(bytes.as_slice(), table, dictionary);
         }
         read(BufReader::new(File::open(path)?), table, dictionary)
     };
@@ -727,6 +768,25 @@ mod tests {
                 Err(DictionaryError::InvalidRow { line: 2, .. })
             ));
         }
+    }
+
+    #[test]
+    fn short_and_final_prefixes_keep_exact_priority_and_partial_matches_separate() {
+        let dictionary = Dictionary::from_rime_reader(Cursor::new(
+            "...\n甲\ta\n乙\taa\n丙\taaaa\n丁\tzzza\n甲\tzzz\t1\n乙\tzzz\t2\n甲\tzzz\t2\n丙\tzzz\t3\n",
+        )).unwrap();
+        let query = |key: &str| {
+            let (rows, prefix) = dictionary.exact_prefix(key);
+            (rows.map(|e| e.text).collect::<Vec<_>>(), prefix)
+        };
+        assert_eq!(query("a"), (vec!["甲"], true));
+        assert_eq!(query("aa"), (vec!["乙"], true));
+        assert_eq!(query("aaa"), (vec![], true));
+        assert_eq!(query("aaaaa"), (vec![], false));
+        assert_eq!(query("zz"), (vec![], true));
+        assert_eq!(query("zzz"), (vec!["丙", "乙", "甲"], true));
+        assert_eq!(query("zzza"), (vec!["丁"], true));
+        assert_eq!(query("zzzz"), (vec![], false));
     }
 
     #[test]

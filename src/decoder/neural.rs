@@ -162,7 +162,7 @@ impl Decoder {
         if !still_current() {
             return Ok(None);
         }
-        reranker.retain_search_prefixes(search);
+        reranker.retain_prefixes(search);
         Ok(Some(
             finished.into_iter().map(|path| path.candidate).collect(),
         ))
@@ -184,7 +184,8 @@ impl Decoder {
                 if end != n && longest[end] == 0 {
                     continue;
                 }
-                let mut seen = HashSet::new();
+                // Exact rows are unique by text and syllable boundaries. A
+                // one-syllable row has only one possible boundary.
                 for (entry, character) in self
                     .dictionary
                     .exact(&input.key[start..end])
@@ -197,7 +198,6 @@ impl Decoder {
                             && model.contains_character(character))
                         .then_some((entry, character))
                     })
-                    .filter(|(entry, _)| seen.insert(entry.text))
                     .take(SPAN_ENTRIES)
                 {
                     arcs[start].push(Edge {

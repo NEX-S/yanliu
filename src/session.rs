@@ -138,10 +138,7 @@ impl Session {
             return false;
         }
         self.cursor -= 1;
-        self.pending_selection = None;
-        self.input.remove(self.cursor);
-        self.refresh();
-        true
+        self.delete_forward()
     }
     pub fn delete_forward(&mut self) -> bool {
         if self.cursor == self.input.len() {
@@ -160,51 +157,40 @@ impl Session {
     }
     /// Commit a candidate, keeping the raw input it did not consume.
     pub fn select(&mut self, index: usize) -> Option<String> {
-        let candidate = self.candidates.get(index)?.clone();
-        let pending = if let Some(learning) = &self.learning {
+        let candidate = self.candidates.get(index)?;
+        if let Some(learning) = &self.learning {
             let complete = candidate.consumed == self.input.len();
             let completion = candidate.source == CandidateSource::Completion;
-            let mut pending = if completion {
-                None
-            } else {
-                self.pending_selection.clone()
-            };
-            if let Some((raw, text)) = &mut pending {
-                raw.push_str(&self.input[..candidate.consumed]);
-                text.push_str(&candidate.text);
-            }
-            let joined = pending
+            let joined = self
+                .pending_selection
                 .as_ref()
-                .filter(|_| complete)
-                .map(|(raw, text)| (raw.as_str(), text.as_str()));
+                .filter(|_| complete && !completion)
+                .map(|(raw, prefix)| (raw.as_str(), format!("{prefix}{}", candidate.text)));
             if !learning.record_choice(
                 &self.input,
                 &self.context,
                 &self.candidates,
                 index,
-                joined,
+                joined.as_ref().map(|(raw, text)| (*raw, text.as_str())),
                 self.feedback.as_deref(),
             ) {
                 return None;
             }
             if complete || completion {
-                None
+                self.pending_selection = None;
             } else {
-                pending.or_else(|| {
-                    Some((
-                        self.input[..candidate.consumed].to_owned(),
-                        candidate.text.clone(),
-                    ))
-                })
+                // Any edit breaks the chain, so the first input remains the full spelling.
+                let (_, prefix) = self
+                    .pending_selection
+                    .get_or_insert_with(|| (self.input.clone(), String::new()));
+                prefix.push_str(&candidate.text);
             }
-        } else {
-            None
-        };
+        }
         self.input.drain(..candidate.consumed);
         self.cursor = self.cursor.saturating_sub(candidate.consumed);
-        self.append_context(&candidate.text);
-        self.pending_selection = pending;
-        Some(candidate.text)
+        let text = std::mem::take(&mut self.candidates[index].text);
+        self.append_context(&text);
+        Some(text)
     }
     pub fn commit_raw(&mut self) -> Option<String> {
         self.pending_selection = None;
@@ -227,121 +213,36 @@ impl Session {
         self.refresh();
     }
     pub fn set_context(&mut self, context: &str) -> bool {
-        let start = context
-            .char_indices()
-            .rev()
-            .nth(63)
-            .map_or(0, |(index, _)| index);
-        let context = &context[start..];
+        let context = &context[context_start(context)..];
         if self.context != context {
             self.pending_selection = None;
-            self.context = context.to_owned();
+            context.clone_into(&mut self.context);
             self.refresh();
             true
         } else {
             false
         }
     }
-    /// Apply original-menu indices without changing input or advancing its revision.
-    /// Returns whether the menu changed, or `None` for a stale revision.
-    /// The leader decision is separate from ordering the remaining scored slots.
+    /// Return whether the menu changed, or `None` if the result is stale.
     pub fn apply_candidates(
         &mut self,
         revision: u64,
-        candidates: Vec<Candidate>,
+        mut candidates: Vec<Candidate>,
         promotion: &Promotion,
     ) -> Option<bool> {
         if revision != self.revision {
             return None;
         }
-        let previous = std::mem::replace(&mut self.candidates, candidates);
-        if promotion.index.is_none() && promotion.order.is_empty() && !promotion.feedback {
-            self.feedback = None;
-            return Some(self.candidates != previous);
-        }
         let contextual = self.learning.as_ref().is_some_and(|l| l.contextual());
-        let has_correction = self
-            .candidates
-            .iter()
-            .any(|c| c.converts(&self.input) && c.source.is_correction());
-        let movable =
-            |c: &Candidate| !has_correction || contextual || c.source != CandidateSource::User;
-        // Scores still address the original menu after the leader has moved.
-        let mut source_order: Vec<_> = (0..self.candidates.len()).collect();
-        let order = &promotion.order;
-        if let Some(index) = promotion.index {
-            let preferred = &self.candidates[index];
-            if !has_correction {
-                self.candidates[..=index].rotate_right(1);
-                source_order[..=index].rotate_right(1);
-            } else if preferred.converts(&self.input) && movable(preferred) {
-                // Keep corrections in their own slots, even when the top choice changes.
-                let mut slot = index;
-                for previous in (0..index).rev() {
-                    let candidate = &self.candidates[previous];
-                    if movable(candidate)
-                        && candidate.competes_with(&self.candidates[slot], &self.input)
-                    {
-                        self.candidates.swap(previous, slot);
-                        source_order.swap(previous, slot);
-                        slot = previous;
-                    }
-                }
-            }
-        }
-        if !order.is_empty() {
-            let leader = &self.candidates[0];
-            let mut positions = vec![None; source_order.len()];
-            let slots: Vec<_> = self
-                .candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(position, candidate)| {
-                    if position > 0
-                        && order.contains(&source_order[position])
-                        && candidate.competes_with(leader, &self.input)
-                        && movable(candidate)
-                    {
-                        positions[source_order[position]] = Some(position);
-                        Some(position)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let mut slots = slots.into_iter();
-            for &original in order {
-                let Some(current) = positions[original] else {
-                    continue;
-                };
-                let target = slots.next().expect("each ranked candidate has a slot");
-                let displaced = source_order[target];
-                self.candidates.swap(target, current);
-                source_order.swap(target, current);
-                positions[original] = Some(target);
-                positions[displaced] = Some(current);
-            }
-        }
-        self.feedback = (promotion.feedback && contextual).then(|| {
-            promotion
-                .scores
-                .iter()
-                .map(|score| {
-                    let position = source_order
-                        .iter()
-                        .position(|&index| index == score.index)
-                        .expect("scored candidate is present");
-                    (position, score.language)
-                })
-                .collect()
-        });
-        Some(self.candidates != previous)
+        self.feedback = promotion.apply(&self.input, &mut candidates, contextual);
+        let changed = self.candidates != candidates;
+        self.candidates = candidates;
+        Some(changed)
     }
     pub(crate) fn append_context(&mut self, text: &str) {
-        let context = format!("{}{text}", self.context);
-        if !self.set_context(&context) {
-            self.refresh();
-        }
+        self.context.push_str(text);
+        self.context.drain(..context_start(&self.context));
+        self.refresh();
     }
     fn refresh(&mut self) {
         self.browsed = false;
@@ -359,6 +260,10 @@ impl Session {
         }
         self.candidates = rank_candidates(&self.input, self.learning.as_deref(), candidates);
     }
+}
+
+fn context_start(text: &str) -> usize {
+    text.char_indices().rev().nth(63).map_or(0, |(i, _)| i)
 }
 
 fn rank_candidates(

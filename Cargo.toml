@@ -21,7 +21,7 @@ openvino-sys = { version = "=0.11.1", optional = true, features = ["runtime-link
 sha2 = { version = "0.10", optional = true }
 libloading = { version = "0.8", optional = true }
 zbus = { version = "5.19", optional = true, default-features = false, features = ["tokio"] }
-tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+tokio = { version = "1", optional = true, features = ["rt", "macros", "sync", "signal", "time"] }
 
 [[bin]]
 name = "yanliu"

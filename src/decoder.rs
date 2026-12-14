@@ -59,6 +59,10 @@ impl Candidate {
     }
 }
 
+pub(crate) fn single_initial(input: &str) -> bool {
+    input.len() == 1 && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.as_bytes()[0].to_ascii_lowercase())
+}
+
 pub const MAX_INPUT_BYTES: usize = 128;
 const BEAM: usize = 12;
 const FULL_LIMIT: usize = 24;
@@ -126,15 +130,20 @@ impl Decoder {
         input: &ScannedInput<'_>,
         cache: &mut DecodeCache,
     ) -> Vec<Candidate> {
-        let reuse = !cache.beams.is_empty()
-            && !input.raw.contains('\'')
-            && input.raw.len() > cache.input.len()
-            && input.raw.starts_with(&cache.input);
-        if !reuse {
-            cache.beams.clear();
+        // A separator affects only spans extending past it. The last beam must
+        // always be replayed to interleave completions with exact matches.
+        let shared = input
+            .raw
+            .bytes()
+            .zip(cache.input.bytes())
+            .take_while(|(a, b)| a == b)
+            .filter(|(a, _)| *a != b'\'')
+            .count();
+        let first_end = (shared + 1).min(input.key.len());
+        cache.beams.truncate(first_end);
+        if cache.beams.is_empty() {
             cache.beams.push(vec![State::default()]);
         }
-        let first_end = cache.beams.len();
         cache.beams.resize_with(input.key.len() + 1, Vec::new);
         let mut mixed = self.fill_beams(&input.key, &input.boundaries, first_end, &mut cache.beams);
         // Four initials are four separate syllables even when the greedy parser
@@ -145,7 +154,7 @@ impl Decoder {
                 offer(&mut mixed, &State::default(), &entry, false);
             }
         }
-        if input.raw.len() == 1 && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.key.as_bytes()[0]) {
+        if single_initial(input.raw) {
             let root = State::default();
             // A bare initial confirms one character, but never becomes a parent of longer input.
             for entry in self
@@ -256,7 +265,9 @@ impl Decoder {
                     if end == n {
                         offer(&mut mixed, &root, &entry, false);
                     }
-                    offer(exact, &root, &entry, false);
+                    if abbreviate {
+                        offer(exact, &root, &entry, false);
+                    }
                 }
             }
         }
@@ -541,8 +552,9 @@ fn scan_input(input: &str) -> Option<ScannedInput<'_>> {
     if !valid {
         return None;
     }
-    let mut key = String::new();
-    let mut raw_ends = vec![0];
+    let mut key = String::with_capacity(input.len());
+    let mut raw_ends = Vec::with_capacity(input.len() + 1);
+    raw_ends.push(0);
     let mut boundaries = Vec::new();
     for (i, b) in input.bytes().enumerate() {
         if b == b'\'' {
@@ -576,81 +588,80 @@ fn reserve_readings<'a>(exact_full: Rows<'a>, input: &ScannedInput<'_>) -> Vec<E
         .take(RESERVED_READINGS);
     eligible.take(RESERVED_READINGS).chain(diverse).collect()
 }
-struct Pick<'a> {
-    text: &'a str,
-    consumed: usize,
-    source: CandidateSource,
-    score: f32,
+impl State {
+    fn candidate(&self, consumed: usize) -> Candidate {
+        Candidate {
+            text: self.text.clone(),
+            consumed,
+            source: if self.completion {
+                CandidateSource::Completion
+            } else if self.composed {
+                CandidateSource::Composed
+            } else {
+                CandidateSource::ExactDictionary
+            },
+            score: self.score,
+        }
+    }
 }
+
 fn assemble_picks(
     mixed: &[State],
     beams: &[Vec<State>],
     reserved: &[Entry<'_>],
     input: &ScannedInput<'_>,
 ) -> Vec<Candidate> {
-    let n = input.key.len();
-    let full_len = input.raw.len();
-    let mut picks = Vec::new();
-    for end in (1..=n).rev() {
-        let states = if end == n { mixed } else { &beams[end] };
-        picks.extend(states.iter().map(|state| Pick {
-            text: &state.text,
-            consumed: input.raw_ends[end],
-            source: if state.completion {
-                CandidateSource::Completion
-            } else if state.composed {
-                CandidateSource::Composed
-            } else {
-                CandidateSource::ExactDictionary
-            },
-            score: state.score,
-        }));
+    let mut menu = Vec::with_capacity(CANDIDATE_LIMIT);
+    let consumed = input.raw.len();
+    menu.extend(mixed.iter().map(|state| state.candidate(consumed)));
+    for entry in reserved {
+        let score = extended_score(0.0, entry, false);
+        if let Some(existing) = menu.iter_mut().find(|c| c.text == entry.text) {
+            if score > existing.score {
+                existing.score = score;
+                existing.source = CandidateSource::ExactDictionary;
+            }
+        } else {
+            menu.push(Candidate {
+                text: entry.text.to_owned(),
+                consumed,
+                source: CandidateSource::ExactDictionary,
+                score,
+            });
+        }
     }
-    picks.extend(reserved.iter().map(|entry| Pick {
-        text: entry.text,
-        consumed: full_len,
-        source: CandidateSource::ExactDictionary,
-        score: extended_score(0.0, entry, false),
-    }));
-    picks.sort_by(|a, b| {
-        b.consumed
-            .cmp(&a.consumed)
-            .then(b.score.total_cmp(&a.score))
-            .then(a.text.cmp(b.text))
+    menu.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.text.cmp(&b.text))
     });
-    let mut seen = HashSet::new();
-    picks.retain(|pick| seen.insert((pick.text, pick.consumed)));
-    // Full conversions leave room for prefix selections, but reserved readings
-    // always keep their slots.
-    let reserved: HashSet<&str> = reserved.iter().map(|entry| entry.text).collect();
-    let (full, partial): (Vec<_>, Vec<_>) = picks
-        .into_iter()
-        .partition(|pick| pick.consumed == full_len);
-    let (mut menu, unreserved): (Vec<_>, Vec<_>) = full
-        .into_iter()
-        .partition(|pick| reserved.contains(pick.text));
-    menu.extend(unreserved.into_iter().take(FULL_LIMIT - menu.len()));
-    menu.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.text.cmp(b.text)));
-    // Explicit syllable boundaries remain selectable before longer partial
-    // readings ending inside the next syllable. Each group keeps pick order.
-    let (closed, open): (Vec<_>, Vec<_>) = partial
-        .into_iter()
-        .partition(|pick| input.raw.as_bytes()[pick.consumed - 1] == b'\'');
-    menu.extend(
-        closed
-            .into_iter()
-            .chain(open)
-            .take(CANDIDATE_LIMIT - menu.len()),
-    );
-    menu.into_iter()
-        .map(|pick| Candidate {
-            text: pick.text.to_owned(),
-            consumed: pick.consumed,
-            source: pick.source,
-            score: pick.score,
-        })
-        .collect()
+    if menu.len() > FULL_LIMIT {
+        let reserved: HashSet<_> = reserved.iter().map(|entry| entry.text).collect();
+        let mut slots = 0..FULL_LIMIT - reserved.len();
+        menu.retain(|c| reserved.contains(c.text.as_str()) || slots.next().is_some());
+    }
+
+    // Each prefix beam is already sorted and unique, and distinct ends consume
+    // distinct raw byte counts. Visit explicit boundaries first, longest first.
+    let n = input.key.len();
+    let closed = input
+        .boundaries
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&end| end < n);
+    let open = (1..n)
+        .rev()
+        .filter(|&end| input.raw.as_bytes()[input.raw_ends[end] - 1] != b'\'');
+    let partial = closed.chain(open).flat_map(|end| {
+        beams[end]
+            .iter()
+            .map(move |state| state.candidate(input.raw_ends[end]))
+    });
+    menu.extend(partial.take(CANDIDATE_LIMIT - menu.len()));
+    menu
 }
+
 fn allowed(entry: &Entry<'_>, start: usize, end: usize, boundaries: &[usize]) -> bool {
     boundaries
         .iter()
@@ -730,7 +741,8 @@ fn offer(states: &mut Vec<State>, parent: &State, entry: &Entry<'_>, completion:
     {
         return;
     }
-    let mut text = parent.text.clone();
+    let mut text = String::with_capacity(parent.text.len() + entry.text.len());
+    text.push_str(&parent.text);
     text.push_str(entry.text);
     push_state(
         states,
@@ -1150,6 +1162,24 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source, CandidateSource::Completion);
     }
+    #[test]
+    fn transposition_keeps_the_reading_of_a_tied_word() {
+        let mut rows = String::from("西安\txi an\t9\n西安\txian\t9\n");
+        // A larger table exercises the ordering across spelling groups.
+        for i in 0..31 {
+            rows.push_str(&format!("词{i}\tz\t{}\n", i % 10));
+        }
+        let d = decoder(&rows);
+        for (input, ends) in [("ixan", vec![4]), ("ix'an", vec![2, 4])] {
+            let hit = d
+                .decode(input)
+                .into_iter()
+                .find(|c| c.text == "西安")
+                .unwrap();
+            assert_eq!(hit.source, CandidateSource::Transposition { at: 0, ends });
+        }
+    }
+
     #[test]
     fn transposition_is_bounded_and_cached_results_match() {
         let rows: String = (0..100)

@@ -201,6 +201,7 @@ class LearningReplayTests(unittest.TestCase):
             {'text': '你', 'consumed': 3}, {'text': '不存在', 'consumed': 3}]}])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('bad-second: selection step 2: selected candidate not recalled', result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_refuses_existing_state_or_report_and_never_reads_system_state(self):
         cases = [{'id': 'query', 'input': 'xian'}]

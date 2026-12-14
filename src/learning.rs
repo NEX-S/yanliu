@@ -2,7 +2,6 @@
 use crate::{Candidate, CandidateSource, decoder::MAX_INPUT_BYTES};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -19,12 +18,18 @@ const FEATURES: usize = 4096;
 const WEIGHT_LIMIT: f32 = 8.0;
 const SAVE_DELAY: Duration = Duration::from_millis(250);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
     input: String,
     text: String,
     count: u32,
+}
+
+impl Row {
+    fn key(&self) -> (&str, &str) {
+        (&self.input, &self.text)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +43,8 @@ struct Snapshot {
 
 #[derive(Default)]
 struct State {
-    counts: BTreeMap<(String, String), u32>,
+    // The persisted order also serves as a borrowed-key index for per-key lookups.
+    rows: Vec<Row>,
     adapter: Option<Vec<f32>>,
     updates: u64,
     revision: u64,
@@ -46,20 +52,56 @@ struct State {
 }
 
 impl State {
+    fn find(&self, input: &str, text: &str) -> Result<usize, usize> {
+        self.rows
+            .binary_search_by(|row| row.key().cmp(&(input, text)))
+    }
+
+    fn count(&self, input: &str, text: &str) -> Option<u32> {
+        self.find(input, text).ok().map(|i| self.rows[i].count)
+    }
+
+    fn choices<'a>(&'a self, input: &'a str) -> impl Iterator<Item = &'a Row> {
+        let start = self.rows.partition_point(|r| r.input.as_str() < input);
+        self.rows[start..]
+            .iter()
+            .take_while(move |r| r.input == input)
+    }
+
+    // Shared buckets must not transfer corrections to unconfirmed pinyin.
+    fn parameters(&self, input: &str) -> Option<&[f32]> {
+        let adapter = self.adapter.as_deref()?;
+        self.choices(input).next()?;
+        Some(adapter)
+    }
+
     fn record_count(&mut self, input: &str, text: &str) {
-        let key = (input.to_owned(), text.to_owned());
-        if !self.counts.contains_key(&key) && self.counts.len() == MAX_ROWS {
-            // Evict the least chosen row; the smallest key breaks ties deterministically.
-            let victim = self
-                .counts
+        let mut slot = match self.find(input, text) {
+            Ok(i) => {
+                self.rows[i].count = self.rows[i].count.saturating_add(1);
+                return;
+            }
+            Err(i) => i,
+        };
+        if self.rows.len() == MAX_ROWS {
+            // The first minimum is the smallest key among tied rows.
+            let (victim, _) = self
+                .rows
                 .iter()
-                .min_by_key(|(key, count)| (**count, *key))
-                .map(|(key, _)| key.clone())
-                .expect("full table is nonempty");
-            self.counts.remove(&victim);
+                .enumerate()
+                .min_by_key(|(_, r)| r.count)
+                .unwrap();
+            self.rows.remove(victim);
+            slot -= usize::from(victim < slot);
         }
-        let count = self.counts.entry(key).or_default();
-        *count = count.saturating_add(1);
+        self.rows.insert(
+            slot,
+            Row {
+                input: input.to_owned(),
+                text: text.to_owned(),
+                count: 1,
+            },
+        );
     }
 }
 
@@ -100,7 +142,7 @@ impl Learning {
     /// Recall previously confirmed raw prefixes without changing dictionary candidate identities.
     pub(crate) fn recall(&self, input: &str, candidates: &[Candidate]) -> Vec<Candidate> {
         let state = self.lock();
-        if state.counts.is_empty() {
+        if state.rows.is_empty() {
             return Vec::new();
         }
         let mut rows = Vec::new();
@@ -109,49 +151,42 @@ impl Learning {
                 continue;
             }
             let prefix = &input[..consumed];
-            if consumed == 1
-                && input.len() != 1
-                && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.as_bytes()[0].to_ascii_lowercase())
-            {
+            if input.len() != 1 && crate::decoder::single_initial(prefix) {
                 continue;
             }
-            for ((raw, text), &count) in state.counts.range((prefix.to_owned(), String::new())..) {
-                if raw != prefix {
-                    break;
-                }
+            for row in state.choices(prefix) {
                 // In particular, a matching Completion must keep its untyped-text semantics.
                 if !candidates
                     .iter()
-                    .any(|candidate| candidate.consumed == consumed && candidate.text == *text)
+                    .any(|c| c.consumed == consumed && c.text == row.text)
                 {
-                    rows.push((raw, text, count));
+                    rows.push(row);
                 }
             }
         }
-        let class = |raw: &str| {
-            if raw.len() == input.len() {
+        let class = |row: &Row| {
+            if row.input.len() == input.len() {
                 2
-            } else if raw.ends_with('\'') {
+            } else if row.input.ends_with('\'') {
                 1
             } else {
                 0
             }
         };
-        rows.sort_by(|(a, at, ac), (b, bt, bc)| {
+        rows.sort_unstable_by(|a, b| {
             class(b)
                 .cmp(&class(a))
-                .then(b.len().cmp(&a.len()))
-                .then(bc.cmp(ac))
-                .then(at.cmp(bt))
+                .then(b.input.len().cmp(&a.input.len()))
+                .then(b.count.cmp(&a.count))
+                .then_with(|| a.text.cmp(&b.text))
         });
         rows.into_iter()
             .take(RECALL_LIMIT)
-            .map(|(raw, text, count)| Candidate {
-                text: text.clone(),
-                consumed: raw.len(),
+            .map(|row| Candidate {
+                text: row.text.clone(),
+                consumed: row.input.len(),
                 source: CandidateSource::User,
-                // Use the decoder's lexical-frequency scale with explicit choices as frequency.
-                score: (count as f32).ln_1p() / 14.0 - 2.0,
+                score: (row.count as f32).ln_1p() / 14.0 - 2.0,
             })
             .collect()
     }
@@ -167,14 +202,10 @@ impl Learning {
         candidates
             .into_iter()
             .map(|c| {
-                if state.counts.is_empty() || c.source == CandidateSource::Completion {
+                if c.source == CandidateSource::Completion {
                     return 0;
                 }
-                state
-                    .counts
-                    .get(&(input[..c.consumed].to_owned(), c.text.clone()))
-                    .copied()
-                    .unwrap_or(0)
+                state.count(&input[..c.consumed], &c.text).unwrap_or(0)
             })
             .collect()
     }
@@ -186,36 +217,17 @@ impl Learning {
         candidates: impl IntoIterator<Item = &'a Candidate>,
     ) -> Vec<f32> {
         let candidates = candidates.into_iter();
-        {
-            let state = self.lock();
-            if state.adapter.is_none()
-                || !state
-                    .counts
-                    .range((input.to_owned(), String::new())..)
-                    .next()
-                    .is_some_and(|((raw, _), _)| raw == input)
-            {
-                drop(state);
-                return candidates.map(|_| 0.0).collect();
-            }
+        if self.lock().parameters(input).is_none() {
+            return candidates.map(|_| 0.0).collect();
         }
         let rows: Vec<_> = candidates
             .map(|c| features(&input[..c.consumed], context, &c.text, None))
             .collect();
-        // A concurrent choice may change parameters or evict this input during feature work.
+        // A concurrent choice may evict this input during feature work.
         let state = self.lock();
-        let Some(adapter) = &state.adapter else {
+        let Some(adapter) = state.parameters(input) else {
             return vec![0.0; rows.len()];
         };
-        // Shared features must not transfer corrections to unconfirmed raw pinyin.
-        if !state
-            .counts
-            .range((input.to_owned(), String::new())..)
-            .next()
-            .is_some_and(|((raw, _), _)| raw == input)
-        {
-            return vec![0.0; rows.len()];
-        }
         rows.iter()
             .map(|row| {
                 row.iter()
@@ -317,13 +329,7 @@ impl Learning {
                 .collect();
             let counts: Vec<_> = prior
                 .iter()
-                .map(|&(index, _)| {
-                    state
-                        .counts
-                        .get(&(raw.to_owned(), candidates[index].text.clone()))
-                        .copied()
-                        .unwrap_or(0)
-                })
+                .map(|&(index, _)| state.count(raw, &candidates[index].text).unwrap_or(0))
                 .collect();
             // A recorded full choice participates as a User candidate on the next ranking.
             let (scores, _, margin) = crate::model::fuse_scores(
@@ -525,22 +531,26 @@ impl State {
             if snapshot.rows.len() > MAX_ROWS {
                 return Err(invalid("too many learning rows"));
             }
-            let mut counts = BTreeMap::new();
-            for Row { input, text, count } in snapshot.rows {
-                if input.is_empty()
-                    || input.len() > MAX_INPUT_BYTES
-                    || !input.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
-                    || text.is_empty()
-                    || count == 0
+            let mut rows = snapshot.rows;
+            for row in &rows {
+                if row.input.is_empty()
+                    || row.input.len() > MAX_INPUT_BYTES
+                    || !row
+                        .input
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || b == b'\'')
+                    || row.text.is_empty()
+                    || row.count == 0
                 {
                     return Err(invalid("invalid learning row"));
                 }
-                if counts.insert((input, text), count).is_some() {
-                    return Err(invalid("duplicate learning row"));
-                }
+            }
+            rows.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+            if rows.windows(2).any(|pair| pair[0].key() == pair[1].key()) {
+                return Err(invalid("duplicate learning row"));
             }
             Ok(Self {
-                counts,
+                rows,
                 adapter: snapshot.adapter,
                 updates: snapshot.updates,
                 ..Self::default()
@@ -552,15 +562,7 @@ impl State {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             version: VERSION,
-            rows: self
-                .counts
-                .iter()
-                .map(|((input, text), &count)| Row {
-                    input: input.clone(),
-                    text: text.clone(),
-                    count,
-                })
-                .collect(),
+            rows: self.rows.clone(),
             adapter: self.adapter.clone(),
             updates: self.updates,
         }
@@ -635,14 +637,9 @@ fn unlock(lock: File, directory: &Path) -> io::Result<()> {
 pub fn list(directory: &Path) -> io::Result<serde_json::Value> {
     let path = directory.join("learning.json");
     let state = State::load(&path)?;
-    let rows: Vec<_> = state
-        .counts
-        .into_iter()
-        .map(|((input, text), count)| Row { input, text, count })
-        .collect();
     Ok(serde_json::json!({
         "path": path,
-        "rows": rows,
+        "rows": state.rows,
         "context_model": {
             "updates": state.updates,
             "parameters": state.adapter.map_or(0, |adapter| adapter.len()),
@@ -688,7 +685,7 @@ impl LearningWriter {
     pub fn start(
         directory: &Path,
         contextual: bool,
-        failure: impl Fn(String) + Send + 'static,
+        failure: impl FnOnce(String) + Send + 'static,
     ) -> io::Result<Self> {
         let lock = lock_directory(directory)?;
         let directory = directory.to_owned();
@@ -798,11 +795,7 @@ mod tests {
     }
 
     fn count(learning: &Learning, input: &str, text: &str) -> Option<u32> {
-        learning
-            .lock()
-            .counts
-            .get(&(input.into(), text.into()))
-            .copied()
+        learning.lock().count(input, text)
     }
 
     #[test]
@@ -871,7 +864,7 @@ mod tests {
             }
             assert!(learning.record_choice(input, context, &candidates, 2, None, Some(&prior)));
             let state = learning.lock();
-            assert_eq!(state.counts.get(&(input.into(), "开原".into())), Some(&1));
+            assert_eq!(state.count(input, "开原"), Some(1));
             assert_eq!(state.updates, 1);
             let mut actual_norm_squared = 0.0;
             for ((&actual, old), contextual) in state
@@ -896,7 +889,7 @@ mod tests {
         let prior = [(0, -1.0), (1, -1.2), (2, -20.0)];
         assert!(learning.record_choice("ni", "道路上的", &candidates, 1, None, Some(&prior)));
         let state = learning.lock();
-        assert_eq!(state.counts.get(&("ni".into(), "泥".into())), Some(&1));
+        assert_eq!(state.count("ni", "泥"), Some(1));
         assert_eq!(state.updates, 0);
         assert!(state.adapter.is_none());
     }
@@ -1095,10 +1088,10 @@ mod tests {
         assert_eq!(a.updates, 1);
         assert_eq!(a.updates, b.updates);
         assert_eq!(a.revision, b.revision);
-        assert_eq!(a.counts.get(&("hao".into(), "好".into())), Some(&1));
-        assert_eq!(b.counts.get(&("hao".into(), "好".into())), Some(&1));
-        assert!(!a.counts.contains_key(&("nihao".into(), "你好".into())));
-        assert_eq!(b.counts.get(&("nihao".into(), "你好".into())), Some(&1));
+        assert_eq!(a.count("hao", "好"), Some(1));
+        assert_eq!(b.count("hao", "好"), Some(1));
+        assert_eq!(a.count("nihao", "你好"), None);
+        assert_eq!(b.count("nihao", "你好"), Some(1));
     }
 
     #[test]
@@ -1354,7 +1347,7 @@ mod tests {
         assert!(session.select(0).is_none());
         assert_eq!(session.input(), "ni");
         assert!(session.context().is_empty());
-        assert!(writer.learning.lock().counts.is_empty());
+        assert!(writer.learning.lock().rows.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1411,14 +1404,14 @@ mod tests {
         }
         choose("词0000");
         choose("新");
-        assert_eq!(learning.lock().counts.len(), MAX_ROWS);
+        assert_eq!(learning.lock().rows.len(), MAX_ROWS);
         assert_eq!(count(&learning, "ni", "词0000"), Some(2));
         assert_eq!(count(&learning, "ni", "词0001"), None);
-        *learning
-            .lock()
-            .counts
-            .get_mut(&("ni".into(), "新".into()))
-            .unwrap() = u32::MAX;
+        {
+            let mut state = learning.lock();
+            let index = state.find("ni", "新").unwrap();
+            state.rows[index].count = u32::MAX;
+        }
         choose("新");
         assert_eq!(count(&learning, "ni", "新"), Some(u32::MAX));
     }

@@ -10,15 +10,8 @@ use yanliu::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn main() -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?
-        .block_on(service())
-}
-
-async fn service() -> Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
     let args = <config::Args as clap::Parser>::parse();
     let settings = config::Settings::resolve(&args)?;
     eprintln!(
@@ -39,17 +32,16 @@ async fn service() -> Result<()> {
         &settings.device,
         settings.runtime_dir.as_deref(),
     )?;
-    let (failures, mut failed) = tokio::sync::mpsc::unbounded_channel();
-    let report = move |cause: String| {
-        // Only failures after shutdown has begun find no listener.
-        let _ = failures.send(cause);
-    };
+    let (failure, failed) = tokio::sync::oneshot::channel();
     let mut learning_writer = if settings.learning_enabled {
         let directory = learning::state_directory()?;
         Some(LearningWriter::start(
             &directory,
             settings.contextual_learning,
-            report.clone(),
+            move |cause| {
+                // The final flush reports its own error after the receiver has gone away.
+                let _ = failure.send(cause);
+            },
         )?)
     } else {
         None
@@ -57,33 +49,31 @@ async fn service() -> Result<()> {
     let learning = learning_writer
         .as_ref()
         .map(|writer| writer.learning.clone());
-    let worker = ibus::RankingWorker::start(model, decoder.clone(), report)?;
+    let queue = Arc::new(ibus::RankQueue::default());
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let connection = ibus::serve(
         args.ibus_address.as_deref(),
         args.register,
-        decoder,
+        decoder.clone(),
         learning,
-        &worker,
+        queue.clone(),
     )
     .await?;
     eprintln!("Yanliu IBus factory ready");
-    let failure = tokio::select! {
-        cause = failed.recv() => cause,
-        _ = connection.closed() => Some("IBus connection closed".to_owned()),
-        _ = terminate.recv() => None,
-        _ = interrupt.recv() => None,
+    let result: Result<()> = tokio::select! {
+        result = queue.run(&connection, model, decoder) => result,
+        cause = failed, if learning_writer.is_some() => Err(cause.unwrap_or_else(|e| e.to_string()).into()),
+        _ = connection.closed() => Err("IBus connection closed".into()),
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
     };
-    // Stop ranking, then end D-Bus input before the final learning flush.
-    drop(worker);
+    // The ranking future can no longer publish. Stop input before the final flush.
     let closed = connection.close().await;
     let flushed = learning_writer
         .as_mut()
         .map_or(Ok(()), LearningWriter::finish);
-    if let Some(cause) = failure {
-        return Err(cause.into());
-    }
+    result?;
     closed?;
     Ok(flushed?)
 }

@@ -1,11 +1,17 @@
 use clap::{Parser, Subcommand};
+use serde::{Serialize, Serializer};
 use std::{
     error::Error,
+    fs::{self, OpenOptions},
     io::{self, BufWriter, Write},
-    path::PathBuf,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::Arc,
 };
-use yanliu::{Decoder, Dictionary, Session, model::Model};
+use yanliu::{
+    Candidate, Decoder, Dictionary, Session,
+    model::{Model, Promotion},
+};
 #[path = "yanliu/evaluate.rs"]
 mod evaluate;
 #[path = "yanliu/learning_replay.rs"]
@@ -72,6 +78,99 @@ enum LearningCommand {
     },
 }
 
+// Batch diagnostics follow the same incremental key path as IBus.
+fn type_input(session: &mut Session, context: &str, input: &str) -> Result<()> {
+    session.set_context(context);
+    for ch in input.chars() {
+        session.insert(ch.encode_utf8(&mut [0; 4]))?;
+    }
+    Ok(())
+}
+
+fn refine<T>(
+    session: &mut Session,
+    decoder: &Decoder,
+    model: &mut Model,
+    before: impl FnOnce(&[Candidate]) -> T,
+) -> Result<(T, Promotion)> {
+    let mut snapshot = session.snapshot();
+    let promotion = model
+        .refine(&mut snapshot, decoder, || true)?
+        .expect("synchronous CLI inference cannot be cancelled");
+    let menu = before(&snapshot.candidates);
+    session
+        .apply_candidates(snapshot.revision, snapshot.candidates, &promotion)
+        .expect("synchronous CLI revision cannot change");
+    Ok((menu, promotion))
+}
+
+#[derive(Serialize, PartialEq)]
+struct CandidateReport {
+    consumed: usize,
+    score_bits: u32,
+    source: String,
+    text: String,
+}
+
+impl From<&Candidate> for CandidateReport {
+    fn from(candidate: &Candidate) -> Self {
+        Self {
+            consumed: candidate.consumed,
+            score_bits: candidate.score.to_bits(),
+            source: format!("{:?}", candidate.source),
+            text: candidate.text.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, PartialEq)]
+struct Scoring<C> {
+    candidates: Vec<C>,
+    #[serde(serialize_with = "serialize_promotion")]
+    promotion: Promotion,
+}
+
+// v1 reports expose f32 scores widened to JSON f64. Convert just this menu at write time.
+fn serialize_promotion<S: Serializer>(
+    promotion: &Promotion,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serde_json::to_value(promotion)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
+}
+
+fn write_report(path: &Path, report: &impl Serialize) -> Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    if let Err(error) = serde_json::to_writer_pretty(&mut writer, report)
+        .map_err(io::Error::from)
+        .and_then(|()| writer.flush())
+    {
+        fs::remove_file(path).map_err(|cleanup| {
+            format!(
+                "{}: {error}; cannot remove incomplete report: {cleanup}",
+                path.display()
+            )
+        })?;
+        return Err(format!("{}: {error}", path.display()).into());
+    }
+    Ok(())
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    let mut writer = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writeln!(writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let assets = || -> Result<(Arc<Decoder>, Option<Model>)> {
@@ -96,15 +195,10 @@ fn main() -> Result<()> {
         Command::Decode { input, context } => {
             let (decoder, mut model) = assets()?;
             let mut session = Session::new(decoder.clone(), None);
-            session.insert(&input)?;
             session.set_context(&context);
+            session.insert(&input)?;
             if let Some(model) = &mut model {
-                let mut snapshot = session.snapshot();
-                let promotion = model
-                    .refine(&mut snapshot, &decoder, || true)?
-                    .expect("synchronous CLI inference cannot be cancelled");
-                let _ =
-                    session.apply_candidates(snapshot.revision, snapshot.candidates, &promotion);
+                refine(&mut session, &decoder, model, |_| ())?;
             }
             session.browse();
             let mut output = BufWriter::new(io::stdout().lock());
@@ -142,8 +236,7 @@ fn main() -> Result<()> {
             if let LearningCommand::Clear = command {
                 yanliu::learning::clear(&directory)?;
             }
-            let state = yanliu::learning::list(&directory)?;
-            println!("{}", serde_json::to_string_pretty(&state)?);
+            print_json(&yanliu::learning::list(&directory)?)?;
         }
     }
     Ok(())

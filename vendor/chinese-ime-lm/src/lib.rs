@@ -28,96 +28,27 @@ fn log_softmax_in_place(logits: &mut [f32]) {
     }
 }
 
-/// A weight matrix, kept in whatever precision the file stored it in.
-///
-/// Quantized matrices are not expanded on load. A per-output-row scale is a constant factor for the
-/// whole row, so it lifts out of the dot product and multiplies the result once — identical
-/// arithmetic, a quarter of the memory. The model runs inside an iOS keyboard extension, where
-/// turning a 4.5 MB file into 24.5 MB resident is most of what the process is allowed.
-struct Matrix {
-    inner: Tensor,
-}
-
-impl Matrix {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// `out[row] = dot(x, row) * scale[row]`. Several quantized rows share one pass over `x` so
-    /// their independent sums overlap; each row still uses the same eight-lane sum as `dot_i8`.
-    fn write_gemv(&self, x: &[f32], width: usize, out: &mut [f32]) {
-        match &self.inner {
+impl Tensor {
+    fn write_gemm(&self, mut x: &[f32], width: usize, outputs: usize, mut out: &mut [f32]) {
+        match self {
             Tensor::Float(values) => {
-                for (row, slot) in out.iter_mut().enumerate() {
-                    let start = row * width;
-                    *slot = dot(x, &values[start..start + width]);
+                for (source, target) in x.chunks_exact(width).zip(out.chunks_exact_mut(outputs)) {
+                    for (row, slot) in values.chunks_exact(width).zip(target) {
+                        *slot = dot(source, row);
+                    }
                 }
             }
             Tensor::Quantized { values, scales } => {
-                quantized_gemv(x, values, scales, width, out);
-            }
-        }
-    }
-
-    fn write_gemm(&self, x: &[f32], width: usize, outputs: usize, out: &mut [f32]) {
-        if let Tensor::Quantized { values, scales } = &self.inner {
-            let batch = x.len() / width;
-            let quads = batch / 4;
-            for quad in 0..quads {
-                let source = &x[quad * 4 * width..(quad + 1) * 4 * width];
-                let target = &mut out[quad * 4 * outputs..(quad + 1) * 4 * outputs];
-                let (first, rest) = target.split_at_mut(outputs);
-                let (second, rest) = rest.split_at_mut(outputs);
-                let (third, fourth) = rest.split_at_mut(outputs);
-                quantized_gemv_quad(
-                    [
-                        &source[..width],
-                        &source[width..2 * width],
-                        &source[2 * width..3 * width],
-                        &source[3 * width..],
-                    ],
-                    values,
-                    scales,
-                    width,
-                    [first, second, third, fourth],
-                );
-            }
-            let pairs = batch / 2;
-            for pair in quads * 2..pairs {
-                let source = &x[pair * 2 * width..(pair + 1) * 2 * width];
-                let target = &mut out[pair * 2 * outputs..(pair + 1) * 2 * outputs];
-                let (first, second) = target.split_at_mut(outputs);
-                quantized_gemv_pair(
-                    [&source[..width], &source[width..]],
-                    values,
-                    scales,
-                    width,
-                    [first, second],
-                );
-            }
-            if batch % 2 != 0 {
-                self.write_gemv(
-                    &x[pairs * 2 * width..],
-                    width,
-                    &mut out[pairs * 2 * outputs..],
-                );
-            }
-        } else {
-            for (source, target) in x.chunks_exact(width).zip(out.chunks_exact_mut(outputs)) {
-                self.write_gemv(source, width, target);
-            }
-        }
-    }
-
-    /// One row as `f32`, for the token table, which is read as an embedding as well as multiplied
-    /// as an output projection. A row is `n_embd` values, so materializing it costs nothing.
-    fn row(&self, index: usize, width: usize) -> Vec<f32> {
-        let span = index * width..(index + 1) * width;
-        match &self.inner {
-            Tensor::Float(values) => values[span].to_vec(),
-            Tensor::Quantized { values, scales } => {
-                let scale = scales[index];
-                values[span].iter().map(|&v| f32::from(v) * scale).collect()
+                // Eight independent sums per tile. Share each weight conversion across inputs.
+                while !x.is_empty() {
+                    let rows = match x.len() / width {
+                        1 => quantized::<1, 8>(x, values, scales, width, outputs, out),
+                        2 | 3 => quantized::<2, 4>(x, values, scales, width, outputs, out),
+                        _ => quantized::<4, 2>(x, values, scales, width, outputs, out),
+                    };
+                    x = &x[rows * width..];
+                    out = &mut out[rows * outputs..];
+                }
             }
         }
     }
@@ -152,22 +83,22 @@ struct Config {
 struct Block {
     ln1_weight: Vec<f32>,
     ln1_bias: Vec<f32>,
-    qkv_weight: Matrix,
+    qkv_weight: Tensor,
     qkv_bias: Vec<f32>,
-    proj_weight: Matrix,
+    proj_weight: Tensor,
     proj_bias: Vec<f32>,
     ln2_weight: Vec<f32>,
     ln2_bias: Vec<f32>,
-    fc_weight: Matrix,
+    fc_weight: Tensor,
     fc_bias: Vec<f32>,
-    out_weight: Matrix,
+    out_weight: Tensor,
     out_bias: Vec<f32>,
 }
 
 pub struct SentenceModel {
     config: Config,
     index: HashMap<char, u32>,
-    token: Matrix,
+    token: Tensor,
     position: Vec<f32>,
     blocks: Vec<Block>,
     final_weight: Vec<f32>,
@@ -213,6 +144,12 @@ pub struct Prefix {
     score: f32,
 }
 
+// Context rows see earlier rows in the batch; candidate branches are independent.
+enum Histories<'a> {
+    Context(&'a mut [Arc<[f32]>]),
+    Branches(&'a mut [Prefix]),
+}
+
 impl SentenceModel {
     pub fn load(bytes: &[u8]) -> Result<Self, ModelError> {
         let mut weights = Weights::parse(bytes)?;
@@ -246,6 +183,9 @@ impl SentenceModel {
                 config.n_embd, config.n_head
             )));
         }
+        if config.vocab <= BOS as usize || config.context == 0 {
+            return Err(ModelError::Geometry("no space for BOS".into()));
+        }
         if vocabulary.len() != config.vocab {
             return Err(ModelError::Geometry(format!(
                 "vocabulary holds {} tokens but the configuration says {}",
@@ -273,23 +213,15 @@ impl SentenceModel {
             blocks.push(Block {
                 ln1_weight: weights.take(&name("ln1.weight"))?,
                 ln1_bias: weights.take(&name("ln1.bias"))?,
-                qkv_weight: Matrix {
-                    inner: weights.take_tensor(&name("qkv.weight"))?,
-                },
+                qkv_weight: weights.take_tensor(&name("qkv.weight"))?,
                 qkv_bias: weights.take(&name("qkv.bias"))?,
-                proj_weight: Matrix {
-                    inner: weights.take_tensor(&name("proj.weight"))?,
-                },
+                proj_weight: weights.take_tensor(&name("proj.weight"))?,
                 proj_bias: weights.take(&name("proj.bias"))?,
                 ln2_weight: weights.take(&name("ln2.weight"))?,
                 ln2_bias: weights.take(&name("ln2.bias"))?,
-                fc_weight: Matrix {
-                    inner: weights.take_tensor(&name("fc.weight"))?,
-                },
+                fc_weight: weights.take_tensor(&name("fc.weight"))?,
                 fc_bias: weights.take(&name("fc.bias"))?,
-                out_weight: Matrix {
-                    inner: weights.take_tensor(&name("out.weight"))?,
-                },
+                out_weight: weights.take_tensor(&name("out.weight"))?,
                 out_bias: weights.take(&name("out.bias"))?,
             });
         }
@@ -297,9 +229,7 @@ impl SentenceModel {
         let model = Self {
             config,
             index,
-            token: Matrix {
-                inner: weights.take_tensor("tok.weight")?,
-            },
+            token: weights.take_tensor("tok.weight")?,
             position: weights.take("pos.weight")?,
             blocks,
             final_weight: weights.take("ln_f.weight")?,
@@ -391,7 +321,7 @@ impl SentenceModel {
         for &(prefix, token) in branches {
             let offset = prefix.history.len();
             assert!(offset < self.config.context);
-            x.extend(self.embed(&[token], offset));
+            self.embed(token, offset, &mut x);
             let mut history = Vec::with_capacity(offset + 1);
             history.extend_from_slice(&prefix.history);
             history.push(self.empty_token());
@@ -401,45 +331,12 @@ impl SentenceModel {
                 score: prefix.score + prefix.last_distribution[token as usize],
             });
         }
-        let mut scores = Vec::new();
-        for (layer, block) in self.blocks.iter().enumerate() {
-            let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
-            let qkv = linear(
-                &normed,
-                &block.qkv_weight,
-                &block.qkv_bias,
-                n_embd,
-                3 * n_embd,
-            );
-            let mut attended = vec![0.0; x.len()];
-            for ((prefix, row), out) in advanced
-                .iter_mut()
-                .zip(qkv.chunks_exact(3 * n_embd))
-                .zip(attended.chunks_exact_mut(n_embd))
-            {
-                self.attention(row, layer, &mut prefix.history, &mut scores, out);
-            }
-            let projected = linear(
-                &attended,
-                &block.proj_weight,
-                &block.proj_bias,
-                n_embd,
-                n_embd,
-            );
-            for (slot, value) in x.iter_mut().zip(projected) {
-                *slot += value;
-            }
-            self.feed_forward(&mut x, block);
-        }
-        let normed = layer_norm(&x, &self.final_weight, &self.final_bias, n_embd);
-        let mut logits = vec![0.0; branches.len() * self.config.vocab];
-        self.token
-            .write_gemm(&normed, n_embd, self.config.vocab, &mut logits);
+        self.transform(&mut x, Histories::Branches(&mut advanced));
+        let logits = self.distributions(&x);
         for (prefix, distribution) in advanced
             .iter_mut()
-            .zip(logits.chunks_exact_mut(self.config.vocab))
+            .zip(logits.chunks_exact(self.config.vocab))
         {
-            log_softmax_in_place(distribution);
             prefix.last_distribution = distribution.to_vec();
         }
         advanced
@@ -500,30 +397,47 @@ impl SentenceModel {
         tokens
     }
 
-    fn embed(&self, tokens: &[u32], offset: usize) -> Vec<f32> {
-        let n_embd = self.config.n_embd;
-        let mut x = vec![0.0; tokens.len() * n_embd];
-        for (step, &token) in tokens.iter().enumerate() {
-            let token = (token as usize).min(self.config.vocab - 1);
-            let position = (offset + step).min(self.config.context - 1);
-            let row = &mut x[step * n_embd..(step + 1) * n_embd];
-            let token_row = self.token.row(token, n_embd);
-            let position_row = &self.position[position * n_embd..(position + 1) * n_embd];
-            for ((out, &t), &p) in row.iter_mut().zip(&token_row).zip(position_row) {
-                *out = t + p;
+    fn embed(&self, token: u32, position: usize, x: &mut Vec<f32>) {
+        let n = self.config.n_embd;
+        let index = token as usize;
+        let span = index * n..(index + 1) * n;
+        let positions = &self.position[position * n..(position + 1) * n];
+        match &self.token {
+            Tensor::Float(values) => {
+                x.extend(values[span].iter().zip(positions).map(|(v, p)| v + p))
+            }
+            Tensor::Quantized { values, scales } => {
+                let scale = scales[index];
+                x.extend(
+                    values[span]
+                        .iter()
+                        .zip(positions)
+                        .map(|(&v, p)| f32::from(v) * scale + p),
+                );
             }
         }
-        x
     }
 
-    /// Runs the prefix and keeps every layer's keys and values.
     fn run_prefix(&self, tokens: &[u32]) -> Prefix {
-        let n_embd = self.config.n_embd;
-        let mut x = self.embed(tokens, 0);
+        let n = self.config.n_embd;
+        let mut x = Vec::with_capacity(tokens.len() * n);
+        for (position, &token) in tokens.iter().enumerate() {
+            self.embed(token, position, &mut x);
+        }
         let mut history: Vec<_> = tokens.iter().map(|_| self.empty_token()).collect();
+        self.transform(&mut x, Histories::Context(&mut history));
+        Prefix {
+            history,
+            last_distribution: self.distributions(&x[x.len() - n..]),
+            score: 0.0,
+        }
+    }
+
+    fn transform(&self, x: &mut [f32], mut histories: Histories<'_>) {
+        let n_embd = self.config.n_embd;
         let mut scores = Vec::new();
         for (layer, block) in self.blocks.iter().enumerate() {
-            let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
+            let normed = layer_norm(x, &block.ln1_weight, &block.ln1_bias, n_embd);
             let qkv = linear(
                 &normed,
                 &block.qkv_weight,
@@ -537,7 +451,11 @@ impl SentenceModel {
                 .zip(attended.chunks_exact_mut(n_embd))
                 .enumerate()
             {
-                self.attention(row, layer, &mut history[..=step], &mut scores, out);
+                let history = match &mut histories {
+                    Histories::Context(tokens) => &mut tokens[..=step],
+                    Histories::Branches(branches) => &mut branches[step].history[..],
+                };
+                self.attention(row, layer, history, &mut scores, out);
             }
             let projected = linear(
                 &attended,
@@ -549,15 +467,7 @@ impl SentenceModel {
             for (slot, value) in x.iter_mut().zip(projected) {
                 *slot += value;
             }
-            self.feed_forward(&mut x, block);
-        }
-        let last = (tokens.len() - 1) * n_embd;
-        let last_hidden = layer_norm(&x[last..], &self.final_weight, &self.final_bias, n_embd);
-        let last_distribution = self.distribution(&last_hidden);
-        Prefix {
-            history,
-            last_distribution,
-            score: 0.0,
+            self.feed_forward(x, block);
         }
     }
 
@@ -586,12 +496,15 @@ impl SentenceModel {
         }
     }
 
-    /// log P over the whole vocabulary for the state at `hidden`.
-    fn distribution(&self, hidden: &[f32]) -> Vec<f32> {
-        let n_embd = self.config.n_embd;
-        let mut logits = vec![0.0; self.config.vocab];
-        self.token.write_gemv(hidden, n_embd, &mut logits);
-        log_softmax_in_place(&mut logits);
+    fn distributions(&self, hidden: &[f32]) -> Vec<f32> {
+        let width = self.config.n_embd;
+        let vocab = self.config.vocab;
+        let normed = layer_norm(hidden, &self.final_weight, &self.final_bias, width);
+        let mut logits = vec![0.0; hidden.len() / width * vocab];
+        self.token.write_gemm(&normed, width, vocab, &mut logits);
+        for row in logits.chunks_exact_mut(vocab) {
+            log_softmax_in_place(row);
+        }
         logits
     }
 
@@ -635,8 +548,17 @@ impl SentenceModel {
         }
     }
 }
-/// One completed beam or ranking pass. Long contexts and large models hold fewer
-/// states; the active frontier is independent of this reuse budget.
+// Parents are visited first. Each retained state contributes just its own new KV row.
+impl Prefix {
+    fn bytes(&self) -> usize {
+        (self.last_distribution.len() + self.history.last().unwrap().len())
+            * std::mem::size_of::<f32>()
+            + std::mem::size_of_val(&self.history[..])
+    }
+}
+
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct PrefixCache {
     states: HashMap<String, Arc<Prefix>>,
@@ -645,13 +567,9 @@ pub struct PrefixCache {
 
 impl PrefixCache {
     fn remember(&mut self, text: &str, state: &Arc<Prefix>) {
-        // Each pass visits parents first, so only the final KV row is new.
-        let bytes = (state.last_distribution.len() + state.history.last().unwrap().len())
-            * std::mem::size_of::<f32>()
-            + std::mem::size_of_val(&state.history[..]);
-        if self.bytes + bytes <= 8 * 1024 * 1024 {
+        if self.bytes + state.bytes() <= CACHE_BYTES {
             self.states.insert(text.into(), Arc::clone(state));
-            self.bytes += bytes;
+            self.bytes += state.bytes();
         }
     }
 }
@@ -659,8 +577,7 @@ impl PrefixCache {
 pub struct Reranker {
     model: Arc<SentenceModel>,
     cached: Option<(Vec<u32>, Prefix)>,
-    search: PrefixCache,
-    ranked: PrefixCache,
+    prefixes: PrefixCache,
 }
 
 impl Reranker {
@@ -668,12 +585,11 @@ impl Reranker {
         Self {
             model,
             cached: None,
-            search: PrefixCache::default(),
-            ranked: PrefixCache::default(),
+            prefixes: PrefixCache::default(),
         }
     }
 
-    pub fn model(&self) -> &SentenceModel {
+    pub fn model(&self) -> &Arc<SentenceModel> {
         &self.model
     }
 
@@ -697,13 +613,26 @@ impl Reranker {
         if !self.cached.as_ref().is_some_and(|(old, _)| *old == tokens) {
             let root = self.model.run_prefix(&tokens);
             self.cached = Some((tokens, root));
-            self.search = PrefixCache::default();
-            self.ranked = PrefixCache::default();
+            self.prefixes = PrefixCache::default();
         }
     }
 
-    pub fn retain_search_prefixes(&mut self, search: PrefixCache) {
-        self.search = search;
+    /// Only a completed pass updates the cache. At capacity restart with its
+    /// parent-first states rather than retaining children without their parents.
+    pub fn retain_prefixes(&mut self, pass: PrefixCache) {
+        let cache = &mut self.prefixes;
+        let added: usize = pass
+            .states
+            .iter()
+            .filter(|(key, _)| !cache.states.contains_key(*key))
+            .map(|(_, state)| state.bytes())
+            .sum();
+        if cache.bytes + added <= CACHE_BYTES {
+            cache.states.extend(pass.states);
+            cache.bytes += added;
+        } else {
+            *cache = pass;
+        }
     }
 
     /// Advance all distinct missing prefixes of a single depth. The text includes
@@ -722,11 +651,7 @@ impl Reranker {
                 indices.push(i);
                 continue;
             }
-            let hit = self
-                .search
-                .states
-                .get(text)
-                .or_else(|| self.ranked.states.get(text));
+            let hit = self.prefixes.states.get(text);
             if hit.is_none() {
                 let ch = text.chars().next_back().unwrap();
                 let token = self.model.index.get(&ch).copied().unwrap_or(UNK);
@@ -781,14 +706,13 @@ impl Reranker {
             .iter()
             .enumerate()
             .filter(|(_, text)| !text.is_empty())
-            .map(|(i, &text)| (i, text.char_indices(), None::<Arc<Prefix>>))
+            .map(|(i, &text)| (i, text.chars(), None::<Arc<Prefix>>))
             .collect();
         let mut next = PrefixCache::default();
         let mut scores = vec![f32::NEG_INFINITY; candidates.len()];
         for depth in 1..=limit {
-            let mut texts = Vec::with_capacity(active.len());
             active.retain_mut(|(i, chars, state)| {
-                let (start, ch) = chars.next().unwrap();
+                let ch = chars.next().unwrap();
                 if chars.as_str().is_empty() || depth == limit {
                     let parent = state.as_deref().unwrap_or(root);
                     let token = self.model.index.get(&ch).copied().unwrap_or(UNK);
@@ -796,7 +720,6 @@ impl Reranker {
                         (parent.score + parent.last_distribution[token as usize]) / depth as f32;
                     false
                 } else {
-                    texts.push(&candidates[*i][..start + ch.len_utf8()]);
                     true
                 }
             });
@@ -805,47 +728,49 @@ impl Reranker {
             }
             let branches: Vec<_> = active
                 .iter()
-                .zip(texts)
-                .map(|((_, _, state), text)| (state.as_deref().unwrap_or(root), text))
+                .map(|(i, chars, state)| {
+                    let text = candidates[*i];
+                    (
+                        state.as_deref().unwrap_or(root),
+                        &text[..text.len() - chars.as_str().len()],
+                    )
+                })
                 .collect();
             let states = self.advance(&branches, &mut next, &mut still_current)?;
             for ((_, _, state), prefix) in active.iter_mut().zip(states) {
                 *state = Some(prefix);
             }
         }
-        self.ranked = next;
+        if !still_current() {
+            return None;
+        }
+        self.retain_prefixes(next);
         Some(scores)
     }
 }
 
-/// Independent accumulators rather than one running sum.
-///
-/// A single accumulator makes every multiply-add wait for the previous one, so the loop runs at the
-/// latency of the fused multiply-add instead of its throughput and leaves most of the core idle.
-/// Eight partial sums give the pipeline eight independent chains to interleave. The summation order
-/// differs from a serial reduction, which is immaterial here: the result feeds a ranking, and the
-/// order was never guaranteed to match the trainer's anyway.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    const LANES: usize = 8;
+const LANES: usize = 8;
+
+fn dot<T: Copy + Into<f32>>(a: &[f32], b: &[T]) -> f32 {
     let mut partial = [0.0f32; LANES];
     let left = a.chunks_exact(LANES);
     let right = b.chunks_exact(LANES);
     let (tail_left, tail_right) = (left.remainder(), right.remainder());
     for (x, y) in left.zip(right) {
         for lane in 0..LANES {
-            partial[lane] += x[lane] * y[lane];
+            partial[lane] += x[lane] * y[lane].into();
         }
     }
     let mut total = partial.iter().sum::<f32>();
     for (x, y) in tail_left.iter().zip(tail_right) {
-        total += x * y;
+        total += x * (*y).into();
     }
     total
 }
 
 /// `out[m][o] = dot(x[m], w[o]) + bias[o]`, with both operands laid out row-major so every dot
 /// product runs over contiguous memory.
-fn linear(x: &[f32], w: &Matrix, bias: &[f32], inputs: usize, outputs: usize) -> Vec<f32> {
+fn linear(x: &[f32], w: &Tensor, bias: &[f32], inputs: usize, outputs: usize) -> Vec<f32> {
     let rows = x.len() / inputs;
     let mut out = vec![0.0; rows * outputs];
     w.write_gemm(x, inputs, outputs, &mut out);
@@ -857,276 +782,59 @@ fn linear(x: &[f32], w: &Matrix, bias: &[f32], inputs: usize, outputs: usize) ->
     out
 }
 
-/// Eight independent output rows. Each row keeps the eight-lane sum of `dot_i8`; the rows do not
-/// share accumulators, so a row's bits match scoring it alone.
-fn dot8(x: &[f32], rows: [&[i8]; 8]) -> [f32; 8] {
-    const LANES: usize = 8;
-    let mut p0 = [0.0f32; LANES];
-    let mut p1 = [0.0f32; LANES];
-    let mut p2 = [0.0f32; LANES];
-    let mut p3 = [0.0f32; LANES];
-    let mut p4 = [0.0f32; LANES];
-    let mut p5 = [0.0f32; LANES];
-    let mut p6 = [0.0f32; LANES];
-    let mut p7 = [0.0f32; LANES];
-    let n = x.len() / LANES;
-    for chunk in 0..n {
-        let at = chunk * LANES;
-        let x = &x[at..at + LANES];
-        let y0 = &rows[0][at..at + LANES];
-        let y1 = &rows[1][at..at + LANES];
-        let y2 = &rows[2][at..at + LANES];
-        let y3 = &rows[3][at..at + LANES];
-        let y4 = &rows[4][at..at + LANES];
-        let y5 = &rows[5][at..at + LANES];
-        let y6 = &rows[6][at..at + LANES];
-        let y7 = &rows[7][at..at + LANES];
-        for lane in 0..LANES {
-            p0[lane] += x[lane] * f32::from(y0[lane]);
-            p1[lane] += x[lane] * f32::from(y1[lane]);
-            p2[lane] += x[lane] * f32::from(y2[lane]);
-            p3[lane] += x[lane] * f32::from(y3[lane]);
-            p4[lane] += x[lane] * f32::from(y4[lane]);
-            p5[lane] += x[lane] * f32::from(y5[lane]);
-            p6[lane] += x[lane] * f32::from(y6[lane]);
-            p7[lane] += x[lane] * f32::from(y7[lane]);
-        }
-    }
-    let mut totals = [
-        sum_lanes(p0),
-        sum_lanes(p1),
-        sum_lanes(p2),
-        sum_lanes(p3),
-        sum_lanes(p4),
-        sum_lanes(p5),
-        sum_lanes(p6),
-        sum_lanes(p7),
-    ];
-    for index in n * LANES..x.len() {
-        totals[0] += x[index] * f32::from(rows[0][index]);
-        totals[1] += x[index] * f32::from(rows[1][index]);
-        totals[2] += x[index] * f32::from(rows[2][index]);
-        totals[3] += x[index] * f32::from(rows[3][index]);
-        totals[4] += x[index] * f32::from(rows[4][index]);
-        totals[5] += x[index] * f32::from(rows[5][index]);
-        totals[6] += x[index] * f32::from(rows[6][index]);
-        totals[7] += x[index] * f32::from(rows[7][index]);
-    }
-    totals
-}
-
-fn sum_lanes(lanes: [f32; 8]) -> f32 {
-    let mut total = 0.0;
-    for lane in lanes {
-        total += lane;
-    }
-    total
-}
-
-fn quantized_gemv(x: &[f32], values: &[i8], scales: &[f32], width: usize, out: &mut [f32]) {
-    let rows = out.len();
-    let mut row = 0;
-    while row + 8 <= rows {
-        let at = |offset: usize| &values[(row + offset) * width..(row + offset + 1) * width];
-        let dots = dot8(x, [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7)]);
-        for offset in 0..8 {
-            out[row + offset] = dots[offset] * scales[row + offset];
-        }
-        row += 8;
-    }
-    while row < rows {
-        let start = row * width;
-        out[row] = dot_i8(x, &values[start..start + width]) * scales[row];
-        row += 1;
-    }
-}
-
-// Two input rows share each weight conversion without changing either dot product's reduction.
-fn dot2x4(x: [&[f32]; 2], rows: [&[i8]; 4]) -> [[f32; 4]; 2] {
-    const LANES: usize = 8;
-    let mut p00 = [0.0f32; LANES];
-    let mut p01 = [0.0f32; LANES];
-    let mut p02 = [0.0f32; LANES];
-    let mut p03 = [0.0f32; LANES];
-    let mut p10 = [0.0f32; LANES];
-    let mut p11 = [0.0f32; LANES];
-    let mut p12 = [0.0f32; LANES];
-    let mut p13 = [0.0f32; LANES];
-    let n = x[0].len() / LANES;
-    for chunk in 0..n {
-        let at = chunk * LANES;
-        let x0 = &x[0][at..at + LANES];
-        let x1 = &x[1][at..at + LANES];
-        let y0 = &rows[0][at..at + LANES];
-        let y1 = &rows[1][at..at + LANES];
-        let y2 = &rows[2][at..at + LANES];
-        let y3 = &rows[3][at..at + LANES];
-        for lane in 0..LANES {
-            let y0 = f32::from(y0[lane]);
-            let y1 = f32::from(y1[lane]);
-            let y2 = f32::from(y2[lane]);
-            let y3 = f32::from(y3[lane]);
-            p00[lane] += x0[lane] * y0;
-            p01[lane] += x0[lane] * y1;
-            p02[lane] += x0[lane] * y2;
-            p03[lane] += x0[lane] * y3;
-            p10[lane] += x1[lane] * y0;
-            p11[lane] += x1[lane] * y1;
-            p12[lane] += x1[lane] * y2;
-            p13[lane] += x1[lane] * y3;
-        }
-    }
-    let mut totals = [
-        [
-            sum_lanes(p00),
-            sum_lanes(p01),
-            sum_lanes(p02),
-            sum_lanes(p03),
-        ],
-        [
-            sum_lanes(p10),
-            sum_lanes(p11),
-            sum_lanes(p12),
-            sum_lanes(p13),
-        ],
-    ];
-    for index in n * LANES..x[0].len() {
-        for (row, weight) in rows.iter().enumerate() {
-            let weight = f32::from(weight[index]);
-            totals[0][row] += x[0][index] * weight;
-            totals[1][row] += x[1][index] * weight;
-        }
-    }
-    totals
-}
-
-fn quantized_gemv_pair(
-    x: [&[f32]; 2],
+// Keep the same eight-lane reduction for every batch size, including partial tiles.
+fn quantized<const M: usize, const N: usize>(
+    x: &[f32],
     values: &[i8],
     scales: &[f32],
     width: usize,
-    out: [&mut [f32]; 2],
-) {
-    let [first, second] = out;
-    let rows = first.len();
+    outputs: usize,
+    out: &mut [f32],
+) -> usize {
+    let inputs: [_; M] = std::array::from_fn(|i| &x[i * width..(i + 1) * width]);
     let mut row = 0;
-    while row + 4 <= rows {
-        let at = |offset: usize| &values[(row + offset) * width..(row + offset + 1) * width];
-        let dots = dot2x4(x, [at(0), at(1), at(2), at(3)]);
-        for offset in 0..4 {
-            first[row + offset] = dots[0][offset] * scales[row + offset];
-            second[row + offset] = dots[1][offset] * scales[row + offset];
-        }
-        row += 4;
-    }
-    while row < rows {
-        let start = row * width;
-        let weights = &values[start..start + width];
-        first[row] = dot_i8(x[0], weights) * scales[row];
-        second[row] = dot_i8(x[1], weights) * scales[row];
-        row += 1;
-    }
-}
-
-// Four inputs share two output rows, keeping eight independent vector accumulators.
-fn dot4x2(x: [&[f32]; 4], rows: [&[i8]; 2]) -> [[f32; 2]; 4] {
-    const LANES: usize = 8;
-    let mut p00 = [0.0f32; LANES];
-    let mut p01 = [0.0f32; LANES];
-    let mut p10 = [0.0f32; LANES];
-    let mut p11 = [0.0f32; LANES];
-    let mut p20 = [0.0f32; LANES];
-    let mut p21 = [0.0f32; LANES];
-    let mut p30 = [0.0f32; LANES];
-    let mut p31 = [0.0f32; LANES];
-    let n = x[0].len() / LANES;
-    for chunk in 0..n {
-        let at = chunk * LANES;
-        let x0 = &x[0][at..at + LANES];
-        let x1 = &x[1][at..at + LANES];
-        let x2 = &x[2][at..at + LANES];
-        let x3 = &x[3][at..at + LANES];
-        let y0 = &rows[0][at..at + LANES];
-        let y1 = &rows[1][at..at + LANES];
-        for lane in 0..LANES {
-            let y0 = f32::from(y0[lane]);
-            let y1 = f32::from(y1[lane]);
-            p00[lane] += x0[lane] * y0;
-            p01[lane] += x0[lane] * y1;
-            p10[lane] += x1[lane] * y0;
-            p11[lane] += x1[lane] * y1;
-            p20[lane] += x2[lane] * y0;
-            p21[lane] += x2[lane] * y1;
-            p30[lane] += x3[lane] * y0;
-            p31[lane] += x3[lane] * y1;
-        }
-    }
-    let mut totals = [
-        [sum_lanes(p00), sum_lanes(p01)],
-        [sum_lanes(p10), sum_lanes(p11)],
-        [sum_lanes(p20), sum_lanes(p21)],
-        [sum_lanes(p30), sum_lanes(p31)],
-    ];
-    for index in n * LANES..x[0].len() {
-        for (row, weight) in rows.iter().enumerate() {
-            let weight = f32::from(weight[index]);
-            for source in 0..4 {
-                totals[source][row] += x[source][index] * weight;
+    while row + N <= outputs {
+        let weights: [_; N] = std::array::from_fn(|j| {
+            let start = (row + j) * width;
+            &values[start..start + width]
+        });
+        let mut sums = [[[0.0; LANES]; N]; M];
+        for k in 0..width / LANES {
+            let at = k * LANES;
+            let left = inputs.map(|x| &x[at..at + LANES]);
+            let right = weights.map(|w| &w[at..at + LANES]);
+            for lane in 0..LANES {
+                for j in 0..N {
+                    let weight = f32::from(right[j][lane]);
+                    for i in 0..M {
+                        sums[i][j][lane] += left[i][lane] * weight;
+                    }
+                }
             }
         }
-    }
-    totals
-}
-
-fn quantized_gemv_quad(
-    x: [&[f32]; 4],
-    values: &[i8],
-    scales: &[f32],
-    width: usize,
-    out: [&mut [f32]; 4],
-) {
-    let [first, second, third, fourth] = out;
-    let rows = first.len();
-    let mut row = 0;
-    while row + 2 <= rows {
-        let at = |offset: usize| &values[(row + offset) * width..(row + offset + 1) * width];
-        let dots = dot4x2(x, [at(0), at(1)]);
-        for offset in 0..2 {
-            first[row + offset] = dots[0][offset] * scales[row + offset];
-            second[row + offset] = dots[1][offset] * scales[row + offset];
-            third[row + offset] = dots[2][offset] * scales[row + offset];
-            fourth[row + offset] = dots[3][offset] * scales[row + offset];
+        let mut totals = sums.map(|row| row.map(|lanes| lanes.into_iter().sum::<f32>()));
+        for k in width / LANES * LANES..width {
+            for j in 0..N {
+                let weight = f32::from(weights[j][k]);
+                for i in 0..M {
+                    totals[i][j] += inputs[i][k] * weight;
+                }
+            }
         }
-        row += 2;
+        for i in 0..M {
+            for j in 0..N {
+                out[i * outputs + row + j] = totals[i][j] * scales[row + j];
+            }
+        }
+        row += N;
     }
-    if row < rows {
-        let weights = &values[row * width..(row + 1) * width];
-        first[row] = dot_i8(x[0], weights) * scales[row];
-        second[row] = dot_i8(x[1], weights) * scales[row];
-        third[row] = dot_i8(x[2], weights) * scales[row];
-        fourth[row] = dot_i8(x[3], weights) * scales[row];
-    }
-}
-
-/// The quantized counterpart of `dot`, with the same eight independent accumulators and the same
-/// reason for them. The row's scale is applied by the caller, once, rather than to every value:
-/// that is the whole point of keeping the weights as `i8`.
-fn dot_i8(a: &[f32], b: &[i8]) -> f32 {
-    const LANES: usize = 8;
-    let mut partial = [0.0f32; LANES];
-    let left = a.chunks_exact(LANES);
-    let right = b.chunks_exact(LANES);
-    let (tail_left, tail_right) = (left.remainder(), right.remainder());
-    for (x, y) in left.zip(right) {
-        for lane in 0..LANES {
-            partial[lane] += x[lane] * f32::from(y[lane]);
+    for j in row..outputs {
+        let weights = &values[j * width..(j + 1) * width];
+        for i in 0..M {
+            out[i * outputs + j] = dot(inputs[i], weights) * scales[j];
         }
     }
-    let mut total = partial.iter().sum::<f32>();
-    for (x, y) in tail_left.iter().zip(tail_right) {
-        total += x * f32::from(*y);
-    }
-    total
+    M
 }
 
 fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], width: usize) -> Vec<f32> {
@@ -1290,10 +998,10 @@ mod tests {
             *value = ((index % 9) as f32 - 4.0) * 0.125;
         }
         let mut out = vec![0.0; rows];
-        super::quantized_gemv(&x, &values, &scales, width, &mut out);
+        super::quantized::<1, 8>(&x, &values, &scales, width, rows, &mut out);
         for row in 0..rows {
             let start = row * width;
-            let alone = super::dot_i8(&x, &values[start..start + width]) * scales[row];
+            let alone = super::dot(&x, &values[start..start + width]) * scales[row];
             assert_eq!(out[row].to_bits(), alone.to_bits());
         }
         let width = 20;
@@ -1305,10 +1013,10 @@ mod tests {
         let scales = vec![0.5; rows];
         let x: Vec<f32> = (0..width).map(|index| index as f32 * -0.25).collect();
         let mut out = vec![0.0; rows];
-        super::quantized_gemv(&x, &values, &scales, width, &mut out);
+        super::quantized::<1, 8>(&x, &values, &scales, width, rows, &mut out);
         for row in 0..rows {
             let start = row * width;
-            let alone = super::dot_i8(&x, &values[start..start + width]) * scales[row];
+            let alone = super::dot(&x, &values[start..start + width]) * scales[row];
             assert_eq!(out[row].to_bits(), alone.to_bits());
         }
     }
@@ -1333,7 +1041,7 @@ mod tests {
                 .map(|index| ((index * 53 % 101) as f32 - 50.0) / 29.0)
                 .collect();
             for quantized in [true, false] {
-                let inner = if quantized {
+                let matrix = if quantized {
                     super::Tensor::Quantized {
                         values: values.clone(),
                         scales: scales.clone(),
@@ -1346,7 +1054,6 @@ mod tests {
                             .collect(),
                     )
                 };
-                let matrix = super::Matrix { inner };
                 for batch in [0, 1, 2, 3, 4, 5, 6, 7, 12] {
                     let x: Vec<f32> = (0..batch * width)
                         .map(|index| ((index * 37 % 251) as f32 - 125.0) / 13.0)
@@ -1356,7 +1063,15 @@ mod tests {
                         .chunks_exact(width)
                         .zip(expected.chunks_exact_mut(outputs))
                     {
-                        matrix.write_gemv(source, width, target);
+                        for (i, slot) in target.iter_mut().enumerate() {
+                            let span = i * width..(i + 1) * width;
+                            *slot = match &matrix {
+                                super::Tensor::Quantized { values, scales } => {
+                                    super::dot(source, &values[span]) * scales[i]
+                                }
+                                super::Tensor::Float(values) => super::dot(source, &values[span]),
+                            };
+                        }
                     }
                     let mut actual = vec![0.0; expected.len()];
                     matrix.write_gemm(&x, width, outputs, &mut actual);
@@ -1412,7 +1127,7 @@ mod tests {
             scorer.log_probabilities("", &[""], || true).unwrap(),
             vec![f32::NEG_INFINITY]
         );
-        assert!(scorer.ranked.states.is_empty());
+        assert!(scorer.prefixes.states.is_empty());
     }
 
     #[test]
@@ -1422,8 +1137,8 @@ mod tests {
         scorer
             .log_probabilities("昨天", &["我们", "我们来", "我们去"], || true)
             .unwrap();
-        let known = scorer.ranked.states["我们"].clone();
-        assert!(!scorer.ranked.states.contains_key("我们去"));
+        let known = scorer.prefixes.states["我们"].clone();
+        assert!(!scorer.prefixes.states.contains_key("我们去"));
         let mut cache = super::PrefixCache::default();
         let (prepared, root) = scorer.prefix("昨天", 4).unwrap();
         let parents = prepared
@@ -1442,26 +1157,32 @@ mod tests {
             )
             .unwrap();
         assert!(Arc::ptr_eq(&known, &branches[0]));
-        scorer.retain_search_prefixes(cache);
+        scorer.retain_prefixes(cache);
         scorer
             .log_probabilities("昨天", &["我们去", "你们去"], || true)
             .unwrap();
-        assert!(Arc::ptr_eq(&scorer.ranked.states["你们"], &branches[1]));
+        assert!(Arc::ptr_eq(&scorer.prefixes.states["你们"], &branches[1]));
+        let retained = scorer.prefixes.states.len();
         scorer
             .log_probabilities("昨天", &["今天", "明天"], || true)
             .unwrap();
-        assert_eq!(scorer.ranked.states.len(), 2);
-        assert!(scorer.search.states.contains_key("你们"));
+        assert_eq!(scorer.prefixes.states.len() - retained, 2);
+        assert!(Arc::ptr_eq(&scorer.prefixes.states["你们"], &branches[1]));
+        let bytes = scorer.prefixes.bytes;
+        scorer
+            .log_probabilities("昨天", &["今天", "你们去"], || true)
+            .unwrap();
+        assert_eq!(scorer.prefixes.bytes, bytes);
         scorer.prefix("今天", 4).unwrap();
-        assert!(scorer.search.states.is_empty());
-        assert!(scorer.ranked.states.is_empty());
+        assert!(scorer.prefixes.states.is_empty());
+        assert_eq!(scorer.prefixes.bytes, 0);
 
         let context = "昨天".repeat(40);
         scorer
             .log_probabilities(&context, &["今天去上班"], || true)
             .unwrap();
         scorer.prefix(&context, 3).unwrap();
-        assert!(scorer.ranked.states.is_empty());
+        assert!(scorer.prefixes.states.is_empty());
         let candidates = ["我们去", "我们来"];
         assert_eq!(
             scorer
@@ -1477,7 +1198,15 @@ mod tests {
         scorer
             .log_probabilities("昨天", &["我去"], || true)
             .unwrap();
-        let previous = scorer.ranked.states["我"].clone();
+        let previous = scorer.prefixes.states["我"].clone();
+        let mut calls = 0;
+        assert!(scorer
+            .log_probabilities("昨天", &["今天"], || {
+                calls += 1;
+                calls == 1
+            })
+            .is_none());
+        assert!(!scorer.prefixes.states.contains_key("今"));
         let candidates = ["今天", "明天", "每天", "全天", "阴天", "晴天"];
         let mut batches = 0;
         assert!(scorer
@@ -1489,9 +1218,9 @@ mod tests {
         assert_eq!(batches, 2);
         assert!(std::sync::Arc::ptr_eq(
             &previous,
-            &scorer.ranked.states["我"]
+            &scorer.prefixes.states["我"]
         ));
-        assert_eq!(scorer.ranked.states.len(), 1);
+        assert_eq!(scorer.prefixes.states.len(), 1);
         assert_eq!(
             scorer
                 .log_probabilities("昨天", &candidates, || true)

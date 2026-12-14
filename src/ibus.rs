@@ -7,9 +7,8 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    panic::AssertUnwindSafe,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -97,7 +96,7 @@ pub async fn serve(
     register: bool,
     decoder: Arc<Decoder>,
     learning: Option<Arc<Learning>>,
-    worker: &RankingWorker,
+    queue: Arc<RankQueue>,
 ) -> zbus::Result<Connection> {
     let builder = match address {
         Some(address) => zbus::connection::Builder::address(address)?,
@@ -106,7 +105,7 @@ pub async fn serve(
     let factory = Factory {
         decoder,
         learning,
-        queue: worker.queue.clone(),
+        queue,
         next_id: 0,
     };
     let connection = builder
@@ -172,19 +171,24 @@ async fn register_component(connection: &Connection) -> zbus::Result<()> {
 }
 
 struct RankJob {
-    emitter: SignalEmitter<'static>,
+    path: OwnedObjectPath,
     generation: Arc<AtomicU64>,
     serial: u64,
     snapshot: SessionSnapshot,
 }
+
 impl RankJob {
     fn current(&self) -> bool {
         self.generation.load(Ordering::Acquire) == self.serial
     }
-    async fn publish(self, promotion: &Promotion) -> zbus::Result<()> {
-        let server = self.emitter.connection().object_server();
+
+    async fn publish(self, connection: &Connection, promotion: &Promotion) -> zbus::Result<()> {
         // Only Destroy removes an engine, and it made this job stale first.
-        let interface = match server.interface::<_, Engine>(self.emitter.path()).await {
+        let interface = match connection
+            .object_server()
+            .interface::<_, Engine>(&self.path)
+            .await
+        {
             Ok(interface) => interface,
             Err(zbus::Error::InterfaceNotFound) if !self.current() => return Ok(()),
             Err(error) => return Err(error),
@@ -197,122 +201,70 @@ impl RankJob {
                 promotion,
             ) == Some(true)
         {
-            engine.publish(&self.emitter).await?;
+            engine.publish(interface.signal_emitter()).await?;
         }
         Ok(())
     }
 }
 
-#[derive(Default)]
-struct RankQueue {
-    state: Mutex<QueueState>,
-    ready: Condvar,
-}
-#[derive(Default)]
-struct QueueState {
-    pending: VecDeque<RankJob>,
-    stopped: bool,
-}
 const MAX_PENDING_JOBS: usize = 32;
 
+/// One consumer shares the model across engines. Queued paths do not keep the bus alive.
+#[derive(Default)]
+pub struct RankQueue {
+    pending: Mutex<VecDeque<RankJob>>,
+    ready: tokio::sync::Notify,
+}
+
 impl RankQueue {
-    /// Keep only each engine's latest job, at that engine's place in line.
+    /// Replace each engine's job without losing its place in line.
     fn submit(&self, job: RankJob) {
-        let mut state = self.state.lock().expect("ranking queue poisoned");
-        state
-            .pending
-            .retain(|pending| pending.emitter.path() == job.emitter.path() || pending.current());
-        match state
-            .pending
-            .iter_mut()
-            .find(|pending| pending.emitter.path() == job.emitter.path())
-        {
-            Some(pending) => *pending = job,
-            None => {
-                if state.pending.len() == MAX_PENDING_JOBS {
-                    state.pending.pop_front();
-                }
-                state.pending.push_back(job);
+        let mut pending = self.pending.lock().expect("ranking queue poisoned");
+        pending.retain(|other| other.path == job.path || other.current());
+        if let Some(slot) = pending.iter_mut().find(|other| other.path == job.path) {
+            *slot = job;
+        } else {
+            if pending.len() == MAX_PENDING_JOBS {
+                pending.pop_front();
             }
+            pending.push_back(job);
         }
         self.ready.notify_one();
     }
-}
 
-/// The service's single model thread. It ranks one job at a time and publishes
-/// the refined candidates itself; dropping the worker stops it.
-pub struct RankingWorker {
-    queue: Arc<RankQueue>,
-}
-impl RankingWorker {
-    /// `report` receives the cause when ranking fails; the thread then exits.
-    pub fn start(
+    pub async fn run(
+        &self,
+        connection: &Connection,
         mut model: Model,
         decoder: Arc<Decoder>,
-        report: impl Fn(String) + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let queue = Arc::new(RankQueue::default());
-        let jobs = queue.clone();
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
-            .name("yanliu-model".into())
-            .spawn(move || {
-                let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    loop {
-                        let mut job = {
-                            let state = jobs.state.lock().expect("ranking queue poisoned");
-                            let mut state = jobs
-                                .ready
-                                .wait_while(state, |state| {
-                                    state.pending.is_empty() && !state.stopped
-                                })
-                                .expect("ranking queue poisoned");
-                            if state.stopped {
-                                return Ok(());
-                            }
-                            state.pending.pop_front().expect("woken for a pending job")
-                        };
-                        let generation = &job.generation;
-                        let serial = job.serial;
-                        let promotion = match model.refine(&mut job.snapshot, &decoder, || {
-                            generation.load(Ordering::Acquire) == serial
-                        }) {
-                            Ok(Some(promotion)) => promotion,
-                            Ok(None) => continue,
-                            Err(error) => return Err(format!("ranking inference failed: {error}")),
-                        };
-                        let path = job.emitter.path().to_owned();
-                        if let Err(error) = runtime.block_on(job.publish(&promotion)) {
-                            return Err(format!("ranking publisher at {path}: {error}"));
-                        }
-                    }
-                }));
-                let cause = match run {
-                    Ok(Ok(())) => return,
-                    Ok(Err(cause)) => cause,
-                    Err(panic) => format!(
-                        "ranking worker panicked: {}",
-                        panic
-                            .downcast_ref::<String>()
-                            .map(String::as_str)
-                            .or_else(|| panic.downcast_ref::<&str>().copied())
-                            .unwrap_or("non-string panic payload")
-                    ),
-                };
-                report(cause);
-            })?;
-        Ok(Self { queue })
-    }
-}
-impl Drop for RankingWorker {
-    // Signal instead of joining: an in-flight inference must not block the runtime.
-    fn drop(&mut self) {
-        self.queue
-            .state
-            .lock()
-            .expect("ranking queue poisoned")
-            .stopped = true;
-        self.queue.ready.notify_all();
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        loop {
+            let next = self
+                .pending
+                .lock()
+                .expect("ranking queue poisoned")
+                .pop_front();
+            let Some(mut job) = next else {
+                self.ready.notified().await;
+                continue;
+            };
+            // Await each CPU task before taking the next: no backlog in the blocking pool.
+            let decoder = decoder.clone();
+            let (returned, job, result) = tokio::task::spawn_blocking(move || {
+                let result = model.refine(&mut job.snapshot, &decoder, || {
+                    job.generation.load(Ordering::Acquire) == job.serial
+                });
+                (model, job, result)
+            })
+            .await?;
+            model = returned;
+            if let Some(promotion) = result.map_err(|e| format!("ranking inference failed: {e}"))? {
+                let path = job.path.clone();
+                job.publish(connection, &promotion)
+                    .await
+                    .map_err(|e| format!("ranking publisher at {path}: {e}"))?;
+            }
+        }
     }
 }
 
@@ -494,20 +446,23 @@ impl Engine {
             chinese: true,
         }
     }
-    fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
+    fn invalidate(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::Release) + 1
     }
-    /// Supersede older ranking and queue the current candidates, if any.
-    fn rank(&self, emitter: &SignalEmitter<'_>) {
-        let serial = self.generation.fetch_add(1, Ordering::Release) + 1;
+
+    async fn refresh(&mut self, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
+        let serial = self.invalidate();
+        self.cursor = 0;
+        self.publish(emitter).await?;
         if !self.session.candidates().is_empty() {
             self.queue.submit(RankJob {
-                emitter: emitter.to_owned(),
+                path: emitter.path().to_owned().into(),
                 generation: self.generation.clone(),
                 serial,
                 snapshot: self.session.snapshot(),
             });
         }
+        Ok(())
     }
     fn page_start(&self) -> usize {
         self.cursor / PAGE_SIZE * PAGE_SIZE
@@ -571,9 +526,7 @@ impl Engine {
     }
     async fn clear(&mut self, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
         self.session.reset();
-        self.cursor = 0;
-        self.invalidate();
-        self.publish(emitter).await
+        self.refresh(emitter).await
     }
     async fn commit(emitter: &SignalEmitter<'_>, text: Option<String>) -> zbus::Result<()> {
         match text {
@@ -642,8 +595,8 @@ impl Engine {
                 if keyval != KEYSYM_APOSTROPHE || active =>
             {
                 self.session
-                    .insert(&char::from(keyval as u8).to_string())
-                    .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+                    .insert(char::from(keyval as u8).encode_utf8(&mut [0; 4]))
+                    .map_err(zbus::fdo::Error::InvalidArgs)?;
                 true
             }
             KEYSYM_BACKSPACE if active => {
@@ -735,17 +688,11 @@ impl Engine {
             }
             _ => return Ok(false),
         };
-        // New candidates start at the first one and are ranked again; anything
-        // else is navigation, which keeps the shown order.
-        let changed = self.session.revision() != revision;
-        if changed {
-            self.cursor = 0;
-        }
-        self.publish(&emitter).await?;
-        if changed {
-            self.rank(&emitter);
+        if self.session.revision() != revision {
+            self.refresh(&emitter).await?;
         } else {
             self.invalidate();
+            self.publish(&emitter).await?;
         }
         Ok(handled)
     }
@@ -834,9 +781,7 @@ impl Engine {
             .nth(cursor.min(anchor) as usize)
             .map_or(text.len(), |(index, _)| index);
         if self.session.set_context(&text[..end]) {
-            self.cursor = 0;
-            self.publish(&emitter).await?;
-            self.rank(&emitter);
+            self.refresh(&emitter).await?;
         }
         Ok(())
     }
@@ -850,9 +795,7 @@ impl Engine {
         if button == MOUSE_BUTTON_LEFT && (index as usize) < PAGE_SIZE {
             let index = self.page_start() + index as usize;
             Self::commit(&emitter, self.session.select(index)).await?;
-            self.cursor = 0;
-            self.publish(&emitter).await?;
-            self.rank(&emitter);
+            self.refresh(&emitter).await?;
         }
         Ok(())
     }
@@ -939,7 +882,6 @@ mod tests {
         path::{Path, PathBuf},
         pin::Pin,
         process::{Child, Command, Stdio},
-        sync::mpsc,
         time::{Duration, Instant},
     };
     use zbus::{
@@ -965,11 +907,8 @@ mod tests {
         }
         decoder(&fixture)
     }
-    fn report(cause: String) {
-        eprintln!("ranking failure: {cause}");
-    }
     fn take_job(queue: &RankQueue) -> RankJob {
-        queue.state.lock().unwrap().pending.pop_front().unwrap()
+        queue.pending.lock().unwrap().pop_front().unwrap()
     }
 
     struct TestBus {
@@ -1184,7 +1123,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn uppercase_pinyin_stays_raw_and_selection_commits_chinese() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1217,7 +1156,7 @@ mod tests {
         assert_eq!(learning.revision(), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn digits_space_and_punctuation_select_or_flush_before_the_reply() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1284,7 +1223,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn panel_notes_the_highlighted_candidate_kind_and_click_commits_it() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1365,7 +1304,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn scored_tail_without_a_promotion_publishes_and_digit_selection_uses_it() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1384,13 +1323,13 @@ mod tests {
         );
         let unchanged = take_job(&queue);
         let changed = RankJob {
-            emitter: unchanged.emitter.clone(),
+            path: unchanged.path.clone(),
             generation: unchanged.generation.clone(),
             serial: unchanged.serial,
             snapshot: engine.get().await.session.snapshot(),
         };
         unchanged
-            .publish(&Promotion::for_test(None, &[1, 0, 2]))
+            .publish(&bus.connection, &Promotion::for_test(None, &[1, 0, 2]))
             .await
             .unwrap();
         assert!(
@@ -1399,7 +1338,7 @@ mod tests {
                 .is_empty()
         );
         changed
-            .publish(&Promotion::for_test(None, &[0, 2, 1]))
+            .publish(&bus.connection, &Promotion::for_test(None, &[0, 2, 1]))
             .await
             .unwrap();
         let updates = barrier(&mut signals, engine.signal_emitter()).await;
@@ -1415,7 +1354,7 @@ mod tests {
         assert_eq!(committed(&mut signals).await, "拟");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn unchanged_ranking_keeps_feedback_without_republishing_the_menu() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1446,7 +1385,10 @@ mod tests {
                 total: 0.0,
             })
             .collect();
-        take_job(&queue).publish(&promotion).await.unwrap();
+        take_job(&queue)
+            .publish(&bus.connection, &promotion)
+            .await
+            .unwrap();
         assert!(
             barrier(&mut signals, engine.signal_emitter())
                 .await
@@ -1463,7 +1405,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn panel_shows_raw_input_and_only_the_current_ranking_reorders() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1485,13 +1427,13 @@ mod tests {
         // The stale "n" job publishes nothing; the "ni" job promotes a full
         // conversion and leaves the partial completion in place.
         stale
-            .publish(&Promotion::for_test(Some(1), &[]))
+            .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
             .await
             .unwrap();
         let current = take_job(&queue);
         assert_eq!(current.snapshot.input, "ni");
         current
-            .publish(&Promotion::for_test(Some(1), &[]))
+            .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
             .await
             .unwrap();
         assert_eq!(auxiliary(&mut signals).await, ("ni▏".into(), true));
@@ -1520,7 +1462,7 @@ mod tests {
         assert!(engine.get().await.session.candidates().is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn shortcuts_and_modifier_presses_pass_through_untouched() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1578,7 +1520,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn pending_ranking_does_not_block_keys_and_navigation_keeps_the_order() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1594,7 +1536,7 @@ mod tests {
         assert!(key(&proxy, KEYSYM_DOWN).await);
         assert!(wait_lookup(&mut signals).await);
         pending
-            .publish(&Promotion::for_test(Some(1), &[]))
+            .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
             .await
             .unwrap();
         {
@@ -1606,7 +1548,7 @@ mod tests {
         assert!(late.is_empty(), "late ranking reordered navigation");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn later_pages_select_by_digit_or_click_after_cancelling_late_ranking() {
         let bus = TestBus::new().await;
         let homophones = homophones(40);
@@ -1667,11 +1609,11 @@ mod tests {
             }
             // The in-flight "n" job and the queued "ni" job are both stale.
             first
-                .publish(&Promotion::for_test(Some(1), &[]))
+                .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
                 .await
                 .unwrap();
             take_job(&queue)
-                .publish(&Promotion::for_test(Some(1), &[]))
+                .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
                 .await
                 .unwrap();
             {
@@ -1705,7 +1647,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn surrounding_text_sets_context_before_the_selection_and_rejects_bad_input() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -1761,7 +1703,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn password_property_precedes_keys_sent_without_waiting_for_its_reply() {
         let bus = TestBus::new().await;
         let learning = Arc::new(Learning::new(false));
@@ -1799,7 +1741,7 @@ mod tests {
         assert_eq!(learning.revision(), 0);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn ordered_properties_keep_get_set_errors_and_are_removed_with_the_engine() {
         let bus = TestBus::new().await;
         let (proxy, _) = bus
@@ -1875,7 +1817,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn surrounding_updates_publish_the_menu_used_by_space_digits_and_clicks() {
         let bus = TestBus::new().await;
         for (id, (changed, selection)) in [false, true]
@@ -1890,7 +1832,7 @@ mod tests {
             let mut signals = proxy.receive_all_signals().await.unwrap();
             type_text(&proxy, "ni").await;
             take_job(&queue)
-                .publish(&Promotion::for_test(Some(1), &[]))
+                .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
                 .await
                 .unwrap();
             assert!(key(&proxy, KEYSYM_DOWN).await);
@@ -1934,7 +1876,7 @@ mod tests {
                 assert_eq!(engine.session.revision(), before.revision);
                 assert_eq!(engine.generation.load(Ordering::Acquire), generation);
                 assert_eq!(engine.session.candidates(), before.candidates);
-                assert!(queue.state.lock().unwrap().pending.is_empty());
+                assert!(queue.pending.lock().unwrap().is_empty());
                 None
             };
             let published = if changed { &updates } else { &shown };
@@ -1961,7 +1903,7 @@ mod tests {
             assert_eq!(committed(&mut signals).await, expected);
             if let Some(pending) = pending {
                 pending
-                    .publish(&Promotion::for_test(Some(1), &[]))
+                    .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
                     .await
                     .unwrap();
                 assert!(
@@ -1973,7 +1915,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn english_mode_passes_keys_through_and_cancels_late_ranking() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -2000,14 +1942,14 @@ mod tests {
         }
         assert_eq!(learning.revision(), 0);
         pending
-            .publish(&Promotion::for_test(Some(1), &[]))
+            .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
             .await
             .unwrap();
         let late = barrier(&mut signals, engine.signal_emitter()).await;
         assert!(late.is_empty(), "late ranking restored English composition");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn queue_keeps_each_engines_latest_job_in_arrival_order() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -2029,17 +1971,16 @@ mod tests {
             started("/test/engine/1", "ni"),
         ];
         let pending: Vec<_> = queue
-            .state
+            .pending
             .lock()
             .unwrap()
-            .pending
             .iter()
-            .map(|job| started(job.emitter.path().as_str(), &job.snapshot.input))
+            .map(|job| started(job.path.as_str(), &job.snapshot.input))
             .collect();
         assert_eq!(pending, expected);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn ranking_queue_stays_bounded_across_engine_lifetimes() {
         let bus = TestBus::new().await;
         let queue = Arc::default();
@@ -2064,14 +2005,14 @@ mod tests {
                 .unwrap();
                 service.call::<_, _, ()>("Destroy", &()).await.unwrap();
             }
-            assert!(queue.state.lock().unwrap().pending.len() <= MAX_PENDING_JOBS);
+            assert!(queue.pending.lock().unwrap().len() <= MAX_PENDING_JOBS);
         }
-        let state = queue.state.lock().unwrap();
-        assert_eq!(state.pending.len(), MAX_PENDING_JOBS);
-        assert!(state.pending.iter().all(RankJob::current));
+        let pending = queue.pending.lock().unwrap();
+        assert_eq!(pending.len(), MAX_PENDING_JOBS);
+        assert!(pending.iter().all(RankJob::current));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn lifecycle_events_cancel_late_ranking() {
         let bus = TestBus::new().await;
         for (id, action) in [
@@ -2118,7 +2059,7 @@ mod tests {
                 }
             }
             pending
-                .publish(&Promotion::for_test(Some(1), &[]))
+                .publish(&bus.connection, &Promotion::for_test(Some(1), &[]))
                 .await
                 .unwrap();
             let late = barrier(&mut signals, engine.signal_emitter()).await;
@@ -2126,31 +2067,28 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn publisher_failure_reports_the_original_cause_and_drop_stops_the_queue() {
+    #[tokio::test]
+    async fn publisher_failure_stops_ranking_and_reports_the_original_cause() {
         let bus = TestBus::new().await;
         let weights =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("data/models/sentence-model.safetensors");
-        let (sender, failures) = mpsc::channel();
         let decoder = decoder("...\n现\txian\t1000\n西安\txi an\t1\n西\txi\t100\n安\tan\t90\n");
-        let worker = RankingWorker::start(
-            Model::load(&weights, "cpu", None).unwrap(),
-            decoder.clone(),
-            move |cause| sender.send(cause).unwrap(),
-        )
-        .unwrap();
-        let mut session = Session::new(decoder, None);
+        let mut session = Session::new(decoder.clone(), None);
         session.set_context("我去");
         session.insert("xian").unwrap();
-        worker.queue.submit(RankJob {
-            emitter: SignalEmitter::new(&bus.connection, "/missing/engine")
-                .unwrap()
-                .to_owned(),
+        let queue = RankQueue::default();
+        queue.submit(RankJob {
+            path: OwnedObjectPath::try_from("/missing/engine").unwrap(),
             generation: Arc::default(),
             serial: 0,
             snapshot: session.snapshot(),
         });
-        let cause = failures.recv_timeout(WAIT).unwrap();
+        let model = Model::load(&weights, "cpu", None).unwrap();
+        let cause = tokio::time::timeout(WAIT, queue.run(&bus.connection, model, decoder))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
         assert!(
             cause.starts_with("ranking publisher at /missing/engine: "),
             "{cause}"
@@ -2159,12 +2097,10 @@ mod tests {
             cause.contains(&zbus::Error::InterfaceNotFound.to_string()),
             "{cause}"
         );
-        let queue = worker.queue.clone();
-        drop(worker);
-        assert!(queue.state.lock().unwrap().stopped);
+        assert!(queue.pending.lock().unwrap().is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn neural_recall_reaches_the_panel_with_candidate_identity() {
         let bus = TestBus::new().await;
         let weights =
@@ -2173,12 +2109,9 @@ mod tests {
         let decoder = decoder(
             "...\n西\txi\t1\n安\tan\t90\n喜\txi\t1000\n戏\txi\t1000\n系\txi\t1000\n夕\txi\t1000\n细\txi\t1000\n息\txi\t1000\n习\txi\t1000\n稀\txi\t1000\n希\txi\t1000\n吸\txi\t1000\n席\txi\t1000\n袭\txi\t1000\n悉\txi\t1000\n昔\txi\t1000\n惜\txi\t1000\n熄\txi\t1000\n",
         );
-        let worker = RankingWorker::start(
-            Model::load(&weights, "cpu", None).unwrap(),
-            decoder.clone(),
-            report,
-        )
-        .unwrap();
+        let queue = Arc::new(RankQueue::default());
+        let model = Model::load(&weights, "cpu", None).unwrap();
+        let rank = queue.run(&bus.connection, model, decoder.clone());
         let mut expected = Session::new(decoder.clone(), Some(learning.clone()));
         expected.set_context("我去");
         expected.insert("xian").unwrap();
@@ -2203,11 +2136,14 @@ mod tests {
         let mut session = Session::new(decoder, Some(learning));
         session.set_context("我去");
         session.insert("xia").unwrap();
-        let (proxy, engine) = bus.engine(&worker.queue, 1, session).await;
+        let (proxy, engine) = bus.engine(&queue, 1, session).await;
         let mut signals = proxy.receive_all_signals().await.unwrap();
         assert!(key(&proxy, b'n'.into()).await);
         assert!(wait_lookup(&mut signals).await); // Static candidates.
-        assert!(wait_lookup(&mut signals).await); // Ranked candidates.
+        tokio::select! {
+            result = rank => panic!("ranking stopped: {result:?}"),
+            visible = wait_lookup(&mut signals) => assert!(visible),
+        }
         let engine = engine.get().await;
         assert_eq!(engine.session.input(), "xian");
         assert_eq!(engine.session.context(), "我去");

@@ -1,5 +1,7 @@
 //! Bounded pinyin recall and language-model candidate ordering.
-use crate::{Candidate, CandidateSource, Decoder, session::SessionSnapshot};
+use crate::{
+    Candidate, CandidateSource, Decoder, decoder::single_initial, session::SessionSnapshot,
+};
 use chinese_ime_lm::{Reranker, SentenceModel};
 use serde::Serialize;
 use std::{error::Error, path::Path, sync::Arc};
@@ -13,7 +15,7 @@ pub struct Model {
     backend: Backend,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 pub struct CandidateScore {
     pub index: usize,
     pub language: f32,
@@ -25,7 +27,7 @@ pub struct CandidateScore {
     pub total: f32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 pub struct Promotion {
     pub prior_scale: f32,
     pub margin: f32,
@@ -67,6 +69,17 @@ impl Model {
             }
         };
         Ok(Self { backend })
+    }
+
+    /// Independent CPU caches over the same weights. Device requests stay serial.
+    pub fn cpu_worker(&self) -> Option<Self> {
+        match &self.backend {
+            Backend::Cpu(ranker) => Some(Self {
+                backend: Backend::Cpu(Reranker::new(ranker.model().clone())),
+            }),
+            #[cfg(feature = "accelerator")]
+            Backend::Accelerator(_) => None,
+        }
     }
 
     /// Enrich a snapshot with proven pinyin paths, then score its actual menu.
@@ -363,8 +376,70 @@ pub(crate) fn fuse_scores(
     (scores, prior_scale, margin / prior_scale)
 }
 
-#[cfg(test)]
 impl Promotion {
+    /// Compute original index -> final slot once for both menu and feedback.
+    pub(crate) fn apply(
+        &self,
+        input: &str,
+        candidates: &mut [Candidate],
+        contextual: bool,
+    ) -> Option<Vec<(usize, f32)>> {
+        if self.index.is_none() && self.order.is_empty() && !self.feedback {
+            return None;
+        }
+        let has_correction = candidates
+            .iter()
+            .any(|c| c.converts(input) && c.source.is_correction());
+        let movable =
+            |c: &Candidate| !has_correction || contextual || c.source != CandidateSource::User;
+        let mut target: Vec<_> = (0..candidates.len()).collect();
+        if let Some(index) = self.index {
+            let preferred = &candidates[index];
+            if !has_correction {
+                target[..=index].rotate_left(1);
+            } else if preferred.converts(input) && movable(preferred) {
+                // Rotate within the same correction class, skipping protected choices.
+                let mut slot = index;
+                for previous in (0..index).rev() {
+                    let c = &candidates[previous];
+                    if movable(c) && c.competes_with(preferred, input) {
+                        target[previous] = slot;
+                        slot = previous;
+                    }
+                }
+                target[index] = slot;
+            }
+        }
+        if !self.order.is_empty() {
+            let leader = target.iter().position(|&slot| slot == 0).unwrap();
+            let ranked = self.order.iter().copied().filter(|&i| {
+                i != leader
+                    && movable(&candidates[i])
+                    && candidates[i].competes_with(&candidates[leader], input)
+            });
+            let mut slots: Vec<_> = ranked.clone().map(|i| target[i]).collect();
+            slots.sort_unstable();
+            for (i, slot) in ranked.zip(slots) {
+                target[i] = slot;
+            }
+        }
+        let feedback = (self.feedback && contextual).then(|| {
+            self.scores
+                .iter()
+                .map(|s| (target[s.index], s.language))
+                .collect()
+        });
+        for i in 0..target.len() {
+            while target[i] != i {
+                let next = target[i];
+                candidates.swap(i, next);
+                target.swap(i, next);
+            }
+        }
+        feedback
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test(index: Option<usize>, order: &[usize]) -> Self {
         Self {
             prior_scale: 1.0,
@@ -400,10 +475,6 @@ fn scored_order(scores: &[CandidateScore]) -> Vec<usize> {
         }
     });
     sorted.into_iter().map(|score| score.index).collect()
-}
-
-fn single_initial(input: &str) -> bool {
-    input.len() == 1 && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.as_bytes()[0].to_ascii_lowercase())
 }
 
 fn shortlist(

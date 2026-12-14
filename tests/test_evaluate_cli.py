@@ -91,6 +91,23 @@ class EvaluateCliTests(unittest.TestCase):
             self.assertIn('-:2:', result.stderr)
             self.assertFalse(output.exists())
 
+    def test_file_workers_preserve_order_and_report_first_error(self):
+        cases = self.cases() * 3
+        data = self.root / 'cases.jsonl'
+        args = ['--model', str(MODEL), 'evaluate', '--data']
+        serial = self.run_cli(args + ['-'], cases)
+        self.assertEqual(serial.returncode, 0, serial.stderr)
+        data.write_text(''.join(json.dumps(case) + '\n' for case in cases))
+        result = self.run_cli(args + [str(data)], [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, serial.stdout)
+
+        data.write_text(json.dumps(cases[1]) + '\n{"input":"中","gold":"中"}\n{\n')
+        result = self.run_cli(args + [str(data)], [])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'{data}:2:', result.stderr)
+        self.assertEqual(result.stdout, '')
+
     def test_neural_recall_reports_the_actual_scoring_menu_before_promotion(self):
         (self.root / 'dictionaries/8105.dict.yaml').write_text(
             '...\n西\txi\t1\n安\tan\t90\n'
