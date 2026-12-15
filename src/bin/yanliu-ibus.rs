@@ -23,15 +23,19 @@ async fn main() -> Result<()> {
         settings.learning_enabled,
         settings.contextual_learning
     );
-    let decoder = Arc::new(Decoder::new(Dictionary::load_dir(
-        settings.data_dir.join("dictionaries"),
-        settings.user_dictionary.as_deref(),
-    )?));
+    let dictionary = tokio::task::spawn_blocking(move || {
+        Dictionary::load_dir(
+            settings.data_dir.join("dictionaries"),
+            settings.user_dictionary.as_deref(),
+        )
+    });
     let model = Model::load(
         &settings.model,
         &settings.device,
         settings.runtime_dir.as_deref(),
-    )?;
+    );
+    let decoder = Arc::new(Decoder::new(dictionary.await??));
+    let model = model?;
     let (failure, failed) = tokio::sync::oneshot::channel();
     let mut learning_writer = if settings.learning_enabled {
         let directory = learning::state_directory()?;

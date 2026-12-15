@@ -31,7 +31,7 @@ YANLIU_MODEL_DIR=/absolute/path/to/selected-model \
 
 要改用仓库当前默认模型，指定 `YANLIU_MODEL_DIR="$PWD/data/models"`。GPU/NPU 升级仍须显式提供源模型、匹配 IR 和 runtime。
 
-升级先校验当前 `installation.json` 及全部受管理文件的 SHA-256，并检查启动入口、组件、环境文件和配置仍指向这份安装。启动入口支持当前符号链接，以及早期安装实际使用、以 `#!/bin/sh`、`set -eu` 和一条 `exec` 转发到受管理服务的精确 755 脚本；不执行脚本，也不接受其他目标或额外命令。安装清单支持当前工具的 `model` 记录，以及本机早期安装实际使用的 `selected_model` / `model_provenance` 记录；其他形状明确拒绝，不猜测迁移。已有配置、启动入口、组件 XML 和环境文件逐字保留。配置的设备需与 `YANLIU_DEVICE` 一致，`data_dir`、显式 `model` 和 `runtime_dir` 需指向受管理目录；外部模型或数据目录应由用户单独维护。
+升级先校验当前 `installation.json` 及全部受管理文件的 SHA-256，并检查启动入口、组件、环境文件和配置仍指向这份安装。启动入口必须是指向受管理服务的符号链接，清单须包含当前的 `model` 记录。早期启动脚本或旧格式清单会被拒绝，先备份已有配置与自定义文件，再按当前布局安装。已有配置、启动入口、组件 XML 和环境文件逐字保留。配置的设备需与 `YANLIU_DEVICE` 一致，`data_dir`、显式 `model` 和 `runtime_dir` 需指向受管理目录；外部模型或数据目录应由用户单独维护。
 
 新资产准备好后，旧资产移到同盘的 `share/.yanliu-previous`，新资产再移入 `share/yanliu`。当前目录中的非托管文件、目录和符号链接随安装移动到新的当前目录，不读取正文；若与新资产同名则拒绝升级。失败时恢复当前和上一版资产；如果恢复本身也失败，保留整个暂存目录，并在原错误中给出实际路径供人工恢复，不自动清除其中的资产或自定义文件。连续升级只保留上一版；更老备份须通过哈希校验且没有非托管内容，才会在成功后清除。
 
@@ -73,7 +73,7 @@ IBus 上游 XML 将 `FocusId` / `ActiveSurroundingText` 标为 `(b)`，但实际
 
 `tests/ibus_latency.py` 可测私有总线往返、静态候选信号和改变排序的信号时延，最终菜单逐项核对同步 CLI。它验证异步一致性，不证明中文质量、Shell 绘制或键到屏幕延迟。
 
-可选 GPU / NPU 排序使用同一份默认 4M 权重。先建立一次性导出环境，准备独立模型目录和原生运行库；这些步骤只在构建机运行，系统服务不启动 Python：
+GPU / NPU 共用一份由源模型导出的固定推理图。以下使用默认 4M 权重；换模型时，导出和复制要指定同一份源文件。先建立一次性导出环境，准备独立模型目录和原生运行库；这些步骤只在构建机运行，系统服务不启动 Python：
 
 ```sh
 python3 -m venv .cache/yanliu-export
@@ -88,6 +88,8 @@ target/release/yanliu --model .cache/yanliu-ranker-4m/sentence-model.safetensors
 ```
 
 两个准备脚本拒绝覆盖既有输出。运行库脚本默认从官方固定 URL 冷获取并验 archive SHA，也可用 `--archive /path/archive.tar.gz` 复用相同文件；模型导出清单绑定 source、XML、BIN、config、vocab 与许可。源权重不被修改。独立模型目录使已有 CPU 资产与相邻研究 IR 无需改写。导出不训练模型。
+
+GPU / NPU 只接受 `yanliu-tree-ir-v2`。该图保留源模型的 INT8 矩阵和缩放参数，用共享前缀计算下一字概率，参与和 CPU 相同的有界拼音召回及排序。每条路径的上下文窗口为 64，长候选组拆批处理。使用旧图的安装须先按上面的步骤将源模型重新导出到新目录，再升级。
 
 在本机已具备 Intel GPU/NPU 驱动、设备访问权限且上述显式调用成功后，可以安装：
 

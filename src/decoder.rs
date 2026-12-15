@@ -151,11 +151,10 @@ impl Decoder {
         // prefix keeps its usual menu; its four-initial matches remain browsable.
         if input.key.len() == 4 && !self.dictionary.exact_prefix(&input.key).1 {
             for entry in self.four_initials(&input.key).take(BEAM) {
-                offer(&mut mixed, &State::default(), &entry, false);
+                offer(&mut mixed, &cache.beams[0], &entry, false);
             }
         }
         if single_initial(input.raw) {
-            let root = State::default();
             // A bare initial confirms one character, but never becomes a parent of longer input.
             for entry in self
                 .dictionary
@@ -186,7 +185,7 @@ impl Decoder {
                 })
                 .take(SPAN_ENTRIES)
             {
-                offer(&mut mixed, &root, &entry, false);
+                offer(&mut mixed, &cache.beams[0], &entry, false);
             }
         }
         cache.input.clear();
@@ -227,12 +226,10 @@ impl Decoder {
                     .filter(|entry| allowed(entry, start, end, boundaries))
                     .take(SPAN_ENTRIES)
                 {
-                    for state in previous {
-                        if end == n {
-                            offer(&mut mixed, state, &entry, false);
-                        }
-                        offer(exact, state, &entry, false);
+                    if end == n {
+                        offer(&mut mixed, previous, &entry, false);
                     }
+                    offer(exact, previous, &entry, false);
                 }
                 if end == n {
                     for entry in self
@@ -241,9 +238,7 @@ impl Decoder {
                         .filter(|entry| allowed(entry, start, n, boundaries))
                         .take(SPAN_ENTRIES)
                     {
-                        for state in previous {
-                            offer(&mut mixed, state, &entry, true);
-                        }
+                        offer(&mut mixed, previous, &entry, true);
                     }
                 }
             }
@@ -256,17 +251,16 @@ impl Decoder {
                     .iter()
                     .map(|(typed, _)| typed.as_bytes()[0])
                     .collect();
-                let root = State::default();
                 for entry in self
                     .dictionary
                     .by_initials(&initials)
                     .filter(|entry| abbreviation_matches(entry, &pieces))
                 {
                     if end == n {
-                        offer(&mut mixed, &root, &entry, false);
+                        offer(&mut mixed, &parents[0], &entry, false);
                     }
                     if abbreviate {
-                        offer(exact, &root, &entry, false);
+                        offer(exact, &parents[0], &entry, false);
                     }
                 }
             }
@@ -304,7 +298,7 @@ impl Decoder {
                         text: entry.text.to_string(),
                         consumed,
                         source: source(entry.ends.to_vec()),
-                        score: extended_score(0.0, &entry, false),
+                        score: extended_score(0.0, entry.prior(), false),
                     });
                     if candidates.len() == limit {
                         return true;
@@ -396,7 +390,7 @@ impl Decoder {
                         }
                         let priority = (Reverse(consumed), p, to, at, row);
                         let completion = at == consumed;
-                        let score = extended_score(0.0, &entry, completion);
+                        let score = extended_score(0.0, entry.prior(), completion);
                         let compare = |(old_priority, old): &(Priority, Candidate)| {
                             old_priority
                                 .0
@@ -465,7 +459,7 @@ impl Decoder {
                 text: entry.text.to_string(),
                 consumed,
                 source: CandidateSource::ExactDictionary,
-                score: extended_score(0.0, &entry, false),
+                score: extended_score(0.0, entry.prior(), false),
             });
         }
     }
@@ -488,7 +482,7 @@ impl Decoder {
                     text: entry.text.to_owned(),
                     consumed: raw.len(),
                     source: CandidateSource::ExactDictionary,
-                    score: extended_score(0.0, &entry, false),
+                    score: extended_score(0.0, entry.prior(), false),
                 });
             }
         };
@@ -615,7 +609,7 @@ fn assemble_picks(
     let consumed = input.raw.len();
     menu.extend(mixed.iter().map(|state| state.candidate(consumed)));
     for entry in reserved {
-        let score = extended_score(0.0, entry, false);
+        let score = extended_score(0.0, entry.prior(), false);
         if let Some(existing) = menu.iter_mut().find(|c| c.text == entry.text) {
             if score > existing.score {
                 existing.score = score;
@@ -716,11 +710,13 @@ fn abbreviation_matches(entry: &Entry<'_>, pieces: &[(&str, bool)]) -> bool {
                 }
             })
 }
-fn entry_prior(entry: &Entry<'_>) -> f32 {
-    (entry.weight + 1.0).ln() / 14.0
+impl Entry<'_> {
+    fn prior(&self) -> f32 {
+        (self.weight + 1.0).ln() / 14.0
+    }
 }
-fn extended_score(parent_score: f32, entry: &Entry<'_>, completion: bool) -> f32 {
-    parent_score + entry_prior(entry) - 2.0 - if completion { 0.8 } else { 0.0 }
+fn extended_score(parent_score: f32, prior: f32, completion: bool) -> f32 {
+    parent_score + prior - 2.0 - if completion { 0.8 } else { 0.0 }
 }
 fn ranks_before(a: &State, b: &State) -> bool {
     b.score
@@ -728,31 +724,36 @@ fn ranks_before(a: &State, b: &State) -> bool {
         .then(a.text.cmp(&b.text))
         .is_lt()
 }
-fn offer(states: &mut Vec<State>, parent: &State, entry: &Entry<'_>, completion: bool) {
-    let score = extended_score(parent.score, entry, completion);
-    // A full beam drops a lower extension before building its text, unless the
-    // extension would replace a completion with the same text.
-    if states.len() == BEAM
-        && score.total_cmp(&states[BEAM - 1].score).is_lt()
-        && (completion
-            || !states.iter().any(|state| {
-                state.completion && state.text.strip_prefix(&parent.text) == Some(entry.text)
-            }))
-    {
-        return;
+fn offer(states: &mut Vec<State>, parents: &[State], entry: &Entry<'_>, completion: bool) {
+    let prior = entry.prior();
+    for parent in parents {
+        let score = extended_score(parent.score, prior, completion);
+        // Parents are sorted by score. A lower extension can only displace
+        // a completion of the same text, even when that parent comes later.
+        if states.len() == BEAM && score.total_cmp(&states[BEAM - 1].score).is_lt() {
+            if completion || !states.iter().any(|s| s.completion) {
+                break;
+            }
+            if !states
+                .iter()
+                .any(|s| s.completion && s.text.strip_prefix(&parent.text) == Some(entry.text))
+            {
+                continue;
+            }
+        }
+        let mut text = String::with_capacity(parent.text.len() + entry.text.len());
+        text.push_str(&parent.text);
+        text.push_str(entry.text);
+        push_state(
+            states,
+            State {
+                text,
+                score,
+                composed: !parent.text.is_empty(),
+                completion,
+            },
+        );
     }
-    let mut text = String::with_capacity(parent.text.len() + entry.text.len());
-    text.push_str(&parent.text);
-    text.push_str(entry.text);
-    push_state(
-        states,
-        State {
-            text,
-            score,
-            composed: !parent.text.is_empty(),
-            completion,
-        },
-    );
 }
 fn push_state(states: &mut Vec<State>, state: State) {
     if let Some(index) = states
@@ -850,7 +851,7 @@ mod tests {
             assert_eq!(candidate.source, CandidateSource::Completion);
             assert_eq!(
                 candidate.score.to_bits(),
-                extended_score(0.0, &entry, true).to_bits()
+                extended_score(0.0, entry.prior(), true).to_bits()
             );
         }
     }
@@ -1106,7 +1107,10 @@ mod tests {
         for i in 0..11 {
             push_state(&mut beam, state(&format!("x{i}"), 10.0, false, false));
         }
-        let parent = state("a", -5.0, false, false);
+        let parents = [
+            state("y", -4.0, false, false),
+            state("a", -5.0, false, false),
+        ];
         fn entry(text: &str) -> Entry<'_> {
             Entry {
                 text,
@@ -1115,8 +1119,8 @@ mod tests {
                 weight: 0.0,
             }
         }
-        offer(&mut beam, &parent, &entry("c"), true);
-        offer(&mut beam, &parent, &entry("b"), false);
+        offer(&mut beam, &parents, &entry("c"), true);
+        offer(&mut beam, &parents, &entry("b"), false);
         assert_eq!(beam.len(), BEAM);
         assert!(!beam.iter().any(|s| s.text == "ac"));
         assert!(
@@ -1630,7 +1634,7 @@ mod tests {
                     })
                     .unwrap_or_else(|| panic!("{raw} {}", entry.text));
                 if hit.source == CandidateSource::ExactDictionary {
-                    let score = extended_score(0.0, &entry, false);
+                    let score = extended_score(0.0, entry.prior(), false);
                     assert_eq!(hit.score.to_bits(), score.to_bits(), "{raw} {}", entry.text);
                 }
             }

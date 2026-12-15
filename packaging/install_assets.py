@@ -26,8 +26,8 @@ def verify_ir(model_dir, source_dir=None):
     source_dir = source_dir or model_dir
     metadata_file = model_dir / 'sentence-model.openvino.json'
     metadata = json.loads(metadata_file.read_text(encoding='utf-8'))
-    if metadata['format'] != 'yanliu-ranker-ir-v1':
-        raise ValueError(f'{source_dir}/sentence-model.openvino.json: unsupported ranker metadata')
+    if metadata['format'] != 'yanliu-tree-ir-v2':
+        raise ValueError(f'{source_dir}/sentence-model.openvino.json: expected yanliu-tree-ir-v2, got {metadata["format"]!r}')
     for suffix, field in (('safetensors', 'source_sha256'), ('xml', 'xml_sha256'), ('bin', 'bin_sha256')):
         if digest(model_dir / f'sentence-model.{suffix}') != metadata[field]:
             raise ValueError(f'{source_dir}/sentence-model.{suffix}: SHA-256 does not match ranker metadata')
@@ -65,15 +65,11 @@ def installation(directory):
     record = json.loads(manifest.read_text())
     if not isinstance(record, dict) or record.get('format') != 'yanliu-install-v1':
         raise ValueError(f'{directory}: unsupported installation manifest')
-    if set(record) == {'format', 'model', 'files'}:
-        model = record['model']
-        if not isinstance(model, dict) or set(model) != {'source_path', 'sha256'} or not isinstance(model['source_path'], str):
-            raise ValueError(f'{directory}: invalid selected model record')
-    elif set(record) == {'format', 'selected_model', 'model_provenance', 'files'}:
-        if not isinstance(record['selected_model'], str) or record['model_provenance'] != 'models/provenance.json':
-            raise ValueError(f'{directory}: invalid selected model record')
-    else:
+    if set(record) != {'format', 'model', 'files'}:
         raise ValueError(f'{directory}: unsupported installation manifest fields')
+    model = record['model']
+    if not isinstance(model, dict) or set(model) != {'source_path', 'sha256'} or not isinstance(model['source_path'], str):
+        raise ValueError(f'{directory}: invalid selected model record')
     files = record['files']
     if not isinstance(files, dict) or not {'bin/yanliu-ibus', 'models/sentence-model.safetensors'} <= files.keys():
         raise ValueError(f'{directory}: installation lacks the managed binary or model')
@@ -92,10 +88,8 @@ def installation(directory):
             raise ValueError(f'{target}: managed file escapes installation')
         if not target.is_file() or digest(target) != expected:
             raise ValueError(f'{target}: installed SHA-256 does not match installation.json')
-    if 'model' in record and record['model']['sha256'] != files['models/sentence-model.safetensors']:
+    if model['sha256'] != files['models/sentence-model.safetensors']:
         raise ValueError(f'{directory}: selected model SHA-256 does not match files')
-    if 'model_provenance' in record and record['model_provenance'] not in files:
-        raise ValueError(f'{directory}: selected model provenance is not managed')
     return record
 
 
@@ -135,13 +129,7 @@ def managed_layout(destination, launcher, component, environment, config_file, s
     if destination.is_symlink() or not destination.is_dir():
         raise ValueError(f'{destination}: expected a managed installation directory')
     target = destination / 'bin/yanliu-ibus'
-    if launcher.is_symlink():
-        managed_launcher = launcher.readlink() == target
-    else:
-        legacy = f'#!/bin/sh\nset -eu\nexec "{target}" "$@"\n'.encode()
-        managed_launcher = (launcher.is_file() and launcher.stat().st_mode & 0o7777 == 0o755
-                            and launcher.read_bytes() == legacy)
-    if not managed_launcher:
+    if not launcher.is_symlink() or launcher.readlink() != target:
         raise ValueError(f'{launcher}: does not point to the managed service')
     xml = ElementTree.parse(component).getroot()
     if (xml.findtext('name') != 'org.freedesktop.IBus.Yanliu'

@@ -1,7 +1,7 @@
 use super::{
     BEAM, Candidate, CandidateSource, Decoder, SPAN_ENTRIES, ScannedInput, allowed, scan_input,
 };
-use chinese_ime_lm::{ModelError, Prefix, PrefixCache, Reranker, SentenceModel};
+use chinese_ime_lm::{ModelError, Prefix, PrefixCache, Reranker};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -11,16 +11,16 @@ struct Edge {
     prior: f32,
 }
 
-struct Path {
+struct Path<P> {
     text: String,
     end: usize,
     language: f32,
     score: f32,
-    prefix: Option<Arc<Prefix>>,
+    prefix: P,
 }
 
-struct Extension<'a> {
-    parent: &'a Path,
+struct Extension<'a, P> {
+    parent: &'a Path<P>,
     character: char,
     end: usize,
     language: f32,
@@ -44,28 +44,132 @@ impl Decoder {
         if !still_current() {
             return Ok(None);
         }
-        let Some(input) = scan_input(raw) else {
+        let model = reranker.model();
+        let Some(plan) = self.neural_plan(raw, model.context_length(), |ch| {
+            model.contains_character(ch)
+        }) else {
             return Ok(Some(Vec::new()));
         };
-        let (arcs, longest) = self.neural_arcs(&input, reranker.model());
-        // Static recall already retains every one-syllable character. Long targets must not be truncated.
-        if longest <= 1 || longest >= reranker.model().context_length() {
-            return Ok(Some(Vec::new()));
-        }
         if !still_current() {
             return Ok(None);
         }
-        let (prepared, root) = reranker.prefix(context, longest)?;
-        let model = prepared.model();
+        let (prepared, root) = reranker.prefix(context, plan.longest)?;
+        let mut cache = PrefixCache::default();
+        let candidates = plan.search(
+            None::<Arc<Prefix>>,
+            &mut cache,
+            |_, state, ch| {
+                prepared
+                    .model()
+                    .next_log_probability(state.as_deref().unwrap_or(root), ch)
+                    .expect("DAG characters belong to the model vocabulary")
+            },
+            |cache, branches, current| {
+                let batch: Vec<_> = branches
+                    .iter()
+                    .map(|(state, text)| (state.as_deref().unwrap_or(root), *text))
+                    .collect();
+                Ok(prepared
+                    .advance(&batch, cache, current)
+                    .map(|states| states.into_iter().map(Some).collect()))
+            },
+            &mut still_current,
+        )?;
+        if candidates.is_some() {
+            reranker.retain_prefixes(cache);
+        }
+        Ok(candidates)
+    }
+
+    pub(crate) fn neural_plan(
+        &self,
+        raw: &str,
+        window: usize,
+        contains: impl Fn(char) -> bool,
+    ) -> Option<NeuralPlan> {
+        let input = scan_input(raw)?;
+        let (arcs, longest) = self.neural_arcs(&input, contains);
+        // Static recall already has one-syllable characters. Never truncate a target.
+        (longest > 1 && longest < window).then_some(NeuralPlan {
+            arcs,
+            longest,
+            consumed: input.raw.len(),
+        })
+    }
+
+    fn neural_arcs(
+        &self,
+        input: &ScannedInput<'_>,
+        contains: impl Fn(char) -> bool,
+    ) -> (Vec<Vec<Edge>>, usize) {
+        let n = input.key.len();
+        let mut arcs: Vec<Vec<Edge>> = (0..=n).map(|_| Vec::new()).collect();
+        let mut longest = vec![0; n + 1];
+        for start in (0..n).rev() {
+            let Some(maximum) = self.dictionary.longest_syllable(&input.key[start..]) else {
+                continue;
+            };
+            for end in start + 1..=start + maximum {
+                if end != n && longest[end] == 0 {
+                    continue;
+                }
+                // Exact rows are unique by text and syllable boundaries. A
+                // one-syllable row has only one possible boundary.
+                for (entry, character) in self
+                    .dictionary
+                    .exact(&input.key[start..end])
+                    .filter_map(|entry| {
+                        let mut characters = entry.text.chars();
+                        let character = characters.next()?;
+                        (entry.ends.len() == 1
+                            && allowed(&entry, start, end, &input.boundaries)
+                            && characters.next().is_none()
+                            && contains(character))
+                        .then_some((entry, character))
+                    })
+                    .take(SPAN_ENTRIES)
+                {
+                    arcs[start].push(Edge {
+                        end,
+                        character,
+                        prior: entry.prior(),
+                    });
+                    longest[start] = longest[start].max(longest[end] + 1);
+                }
+            }
+        }
+        (arcs, longest[0])
+    }
+}
+
+pub(crate) struct NeuralPlan {
+    arcs: Vec<Vec<Edge>>,
+    pub(crate) longest: usize,
+    consumed: usize,
+}
+
+impl NeuralPlan {
+    pub(crate) fn search<P, C, E, F: FnMut() -> bool>(
+        self,
+        root: P,
+        cache: &mut C,
+        probability: impl Fn(&C, &P, char) -> f32,
+        mut advance: impl FnMut(&mut C, &[(&P, &str)], &mut F) -> Result<Option<Vec<P>>, E>,
+        still_current: &mut F,
+    ) -> Result<Option<Vec<Candidate>>, E> {
+        let Self {
+            arcs,
+            longest,
+            consumed,
+        } = self;
         let mut paths = vec![Path {
             text: String::new(),
             end: 0,
             language: 0.0,
             score: 0.0,
-            prefix: None,
+            prefix: root,
         }];
         let mut finished: Vec<Finished> = Vec::new();
-        let mut search = PrefixCache::default();
         for length in 1..=longest {
             if !still_current() {
                 return Ok(None);
@@ -75,17 +179,14 @@ impl Decoder {
                 if !still_current() {
                     return Ok(None);
                 }
-                let prefix = path.prefix.as_deref().unwrap_or(root);
                 for arc in &arcs[path.end] {
-                    let probability = model
-                        .next_log_probability(prefix, arc.character)
-                        .expect("DAG characters belong to the model vocabulary");
+                    let probability = probability(cache, &path.prefix, arc.character);
                     extensions.push(Extension {
                         parent: path,
                         character: arc.character,
                         end: arc.end,
                         language: path.language + probability,
-                        score: path.score + arc.prior - 2.0,
+                        score: super::extended_score(path.score, arc.prior, false),
                     });
                 }
             }
@@ -111,11 +212,11 @@ impl Decoder {
                 }
                 let mut text = extension.parent.text.clone();
                 text.push(extension.character);
-                if extension.end == input.key.len() {
+                if extension.end + 1 == arcs.len() {
                     finished.push(Finished {
                         candidate: Candidate {
                             text,
-                            consumed: input.raw_ends[extension.end],
+                            consumed,
                             source: if length == 1 {
                                 CandidateSource::ExactDictionary
                             } else {
@@ -131,10 +232,9 @@ impl Decoder {
             }
             let branches: Vec<_> = continuing
                 .iter()
-                .map(|(e, text)| (e.parent.prefix.as_deref().unwrap_or(root), text.as_str()))
+                .map(|(e, text)| (&e.parent.prefix, text.as_str()))
                 .collect();
-            let Some(prefixes) = prepared.advance(&branches, &mut search, &mut still_current)
-            else {
+            let Some(prefixes) = advance(cache, &branches, still_current)? else {
                 return Ok(None);
             };
             paths = continuing
@@ -145,7 +245,7 @@ impl Decoder {
                     end: extension.end,
                     language: extension.language,
                     score: extension.score,
-                    prefix: Some(prefix),
+                    prefix,
                 })
                 .collect();
             finished.sort_by(|a, b| {
@@ -162,54 +262,9 @@ impl Decoder {
         if !still_current() {
             return Ok(None);
         }
-        reranker.retain_prefixes(search);
         Ok(Some(
             finished.into_iter().map(|path| path.candidate).collect(),
         ))
-    }
-
-    fn neural_arcs(
-        &self,
-        input: &ScannedInput<'_>,
-        model: &SentenceModel,
-    ) -> (Vec<Vec<Edge>>, usize) {
-        let n = input.key.len();
-        let mut arcs: Vec<Vec<Edge>> = (0..=n).map(|_| Vec::new()).collect();
-        let mut longest = vec![0; n + 1];
-        for start in (0..n).rev() {
-            let Some(maximum) = self.dictionary.longest_syllable(&input.key[start..]) else {
-                continue;
-            };
-            for end in start + 1..=start + maximum {
-                if end != n && longest[end] == 0 {
-                    continue;
-                }
-                // Exact rows are unique by text and syllable boundaries. A
-                // one-syllable row has only one possible boundary.
-                for (entry, character) in self
-                    .dictionary
-                    .exact(&input.key[start..end])
-                    .filter_map(|entry| {
-                        let mut characters = entry.text.chars();
-                        let character = characters.next()?;
-                        (entry.ends.len() == 1
-                            && allowed(&entry, start, end, &input.boundaries)
-                            && characters.next().is_none()
-                            && model.contains_character(character))
-                        .then_some((entry, character))
-                    })
-                    .take(SPAN_ENTRIES)
-                {
-                    arcs[start].push(Edge {
-                        end,
-                        character,
-                        prior: super::entry_prior(&entry),
-                    });
-                    longest[start] = longest[start].max(longest[end] + 1);
-                }
-            }
-        }
-        (arcs, longest[0])
     }
 }
 
@@ -217,6 +272,7 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::Dictionary;
+    use chinese_ime_lm::SentenceModel;
     use std::{io::Cursor, sync::Arc};
 
     fn model() -> Reranker {
@@ -239,7 +295,8 @@ mod tests {
         let reranker = model();
         for (input, expected) in [("xian", 2), ("xi'an", 2), ("xian'", 2)] {
             let scanned = scan_input(input).unwrap();
-            let (arcs, longest) = decoder.neural_arcs(&scanned, reranker.model());
+            let (arcs, longest) =
+                decoder.neural_arcs(&scanned, |ch| reranker.model().contains_character(ch));
             assert_eq!(longest, expected);
             assert!(arcs[0].iter().any(|arc| arc.character == '西'));
             assert_eq!(
@@ -248,7 +305,9 @@ mod tests {
             );
         }
         for input in ["xiani", "nihao", "x"] {
-            let (_, longest) = decoder.neural_arcs(&scan_input(input).unwrap(), reranker.model());
+            let (_, longest) = decoder.neural_arcs(&scan_input(input).unwrap(), |ch| {
+                reranker.model().contains_character(ch)
+            });
             assert_eq!(longest, 0, "{input}");
         }
         assert!(decoder.decode("nihao").iter().any(|c| c.text == "你好"));
@@ -297,8 +356,8 @@ mod tests {
             let west = decoder.dictionary.exact("xi").next().unwrap();
             let peace = decoder.dictionary.exact("an").next().unwrap();
             let score = super::super::extended_score(
-                super::super::extended_score(0.0, &west, false),
-                &peace,
+                super::super::extended_score(0.0, west.prior(), false),
+                peace.prior(),
                 false,
             );
             assert_eq!(

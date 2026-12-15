@@ -94,20 +94,22 @@ impl Model {
             return Ok(None);
         }
         let additional = match &mut self.backend {
-            Backend::Cpu(reranker) => {
-                let Some(candidates) = decoder.neural_candidates(
-                    &session.input,
-                    &session.context,
-                    reranker,
-                    &mut still_current,
-                )?
-                else {
-                    return Ok(None);
-                };
-                candidates
-            }
+            Backend::Cpu(reranker) => decoder.neural_candidates(
+                &session.input,
+                &session.context,
+                reranker,
+                &mut still_current,
+            )?,
             #[cfg(feature = "accelerator")]
-            Backend::Accelerator(_) => Vec::new(),
+            Backend::Accelerator(ranker) => ranker.recall(
+                decoder,
+                &session.input,
+                &session.context,
+                &mut still_current,
+            )?,
+        };
+        let Some(additional) = additional else {
+            return Ok(None);
         };
         let included = session.include_candidates(&additional);
         if !still_current() {
@@ -131,15 +133,9 @@ impl Model {
             ..
         } = session;
         let personal = learning.as_deref().filter(|learning| learning.contextual());
-        let limit = match &self.backend {
-            Backend::Cpu(_) => 16,
-            #[cfg(feature = "accelerator")]
-            Backend::Accelerator(_) => 9,
-        };
-        let mut considered = shortlist(input, context, candidates, personal.is_some(), limit);
-        if !considered.is_empty() && matches!(&self.backend, Backend::Cpu(_)) {
-            // CPU single characters share the prefix's next-character distribution and need
-            // no tail inference. The fixed accelerator IR keeps its nine-candidate batch.
+        let mut considered = shortlist(input, context, candidates, personal.is_some());
+        if !considered.is_empty() {
+            // Single characters share a single next-character distribution.
             let eligible = |&i: &usize| candidates[i].competes_with(&candidates[0], input);
             let singles = candidates
                 .iter()
@@ -268,14 +264,15 @@ impl Model {
         let known_texts: Vec<_> = known.iter().map(|&index| texts[index]).collect();
         let known_scores = match &mut self.backend {
             Backend::Cpu(reranker) => {
-                let Some(scores) = reranker.log_probabilities(context, &known_texts, still_current)
-                else {
-                    return Ok(None);
-                };
-                scores
+                reranker.log_probabilities(context, &known_texts, still_current)
             }
             #[cfg(feature = "accelerator")]
-            Backend::Accelerator(ranker) => ranker.log_probabilities(context, &known_texts)?,
+            Backend::Accelerator(ranker) => {
+                ranker.log_probabilities(context, &known_texts, still_current)?
+            }
+        };
+        let Some(known_scores) = known_scores else {
+            return Ok(None);
         };
         if !known_scores.iter().all(|score| score.is_finite()) {
             return Err("nonfinite language score for full-input candidate".into());
@@ -483,8 +480,8 @@ fn shortlist(
     candidates: &[Candidate],
     // Contextual learning may overrule the leader that is otherwise protected.
     personal: bool,
-    limit: usize,
 ) -> Vec<usize> {
+    const LIMIT: usize = 16;
     let Some(leader) = candidates.first() else {
         return Vec::new();
     };
@@ -498,9 +495,9 @@ fn shortlist(
     }
     let mut eligible =
         (0..candidates.len()).filter(|&i| candidates[i].competes_with(leader, input));
-    let mut selected: Vec<usize> = eligible.by_ref().take(limit - 2).collect();
+    let mut selected: Vec<usize> = eligible.by_ref().take(LIMIT - 2).collect();
     for i in eligible.clone() {
-        if selected.len() == limit {
+        if selected.len() == LIMIT {
             break;
         }
         let length = candidates[i].text.chars().count();
@@ -512,7 +509,7 @@ fn shortlist(
         }
     }
     for i in eligible {
-        if selected.len() == limit {
+        if selected.len() == LIMIT {
             break;
         }
         if !selected.contains(&i) {
@@ -890,31 +887,23 @@ mod tests {
 
     #[test]
     fn shortlist_protects_leader_and_reserves_length_diversity() {
-        let mut candidates = vec![candidate("现", 4, CandidateSource::Composed); 12];
-        candidates[10].text = "西安".into();
-        assert_eq!(
-            shortlist("xian", "我去", &candidates, false, 9),
-            vec![0, 1, 2, 3, 4, 5, 6, 10, 7]
-        );
-        candidates[0].source = CandidateSource::ExactDictionary;
-        assert!(shortlist("xian", "", &candidates, false, 9).is_empty());
-        assert_eq!(shortlist("xian", "我去", &candidates, false, 9).len(), 9);
-        candidates[0].source = CandidateSource::User;
-        assert!(shortlist("xian", "我去", &candidates, false, 9).is_empty());
-        assert_eq!(shortlist("xian", "我去", &candidates, true, 9).len(), 9);
-        candidates[0].source = CandidateSource::Composed;
-        candidates[0].consumed = 2;
-        assert!(shortlist("xian", "我去", &candidates, true, 9).is_empty());
-    }
-
-    #[test]
-    fn cpu_word_shortlist_keeps_sixteen_with_two_length_diversity_slots() {
         let mut candidates = vec![candidate("现", 4, CandidateSource::Composed); 20];
         candidates[18].text = "西安".into();
-        candidates[19].text = "西安市".into();
         let mut expected: Vec<_> = (0..14).collect();
-        expected.extend([18, 19]);
-        assert_eq!(shortlist("xian", "我去", &candidates, false, 16), expected);
+        expected.extend([18, 14]);
+        assert_eq!(shortlist("xian", "我去", &candidates, false), expected);
+        candidates[19].text = "西安市".into();
+        expected[15] = 19;
+        assert_eq!(shortlist("xian", "我去", &candidates, false), expected);
+        candidates[0].source = CandidateSource::ExactDictionary;
+        assert!(shortlist("xian", "", &candidates, false).is_empty());
+        assert_eq!(shortlist("xian", "我去", &candidates, false), expected);
+        candidates[0].source = CandidateSource::User;
+        assert!(shortlist("xian", "我去", &candidates, false).is_empty());
+        assert_eq!(shortlist("xian", "我去", &candidates, true), expected);
+        candidates[0].source = CandidateSource::Composed;
+        candidates[0].consumed = 2;
+        assert!(shortlist("xian", "我去", &candidates, true).is_empty());
     }
 
     #[test]
@@ -1004,11 +993,11 @@ mod tests {
         ];
         for initial in b"bpmfdtnlgkhjqxrzcsywBPMFDTNLGKHJQXRZCSYW" {
             let input = char::from(*initial).to_string();
-            assert!(shortlist(&input, "前文", &candidates, false, 9).is_empty());
-            assert_eq!(shortlist(&input, "前文", &candidates, true, 9), [0, 1]);
+            assert!(shortlist(&input, "前文", &candidates, false).is_empty());
+            assert_eq!(shortlist(&input, "前文", &candidates, true), [0, 1]);
         }
         for vowel in ["a", "e", "o"] {
-            assert_eq!(shortlist(vowel, "前文", &candidates, false, 9), [0, 1]);
+            assert_eq!(shortlist(vowel, "前文", &candidates, false), [0, 1]);
         }
     }
 

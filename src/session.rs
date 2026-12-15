@@ -269,18 +269,8 @@ fn context_start(text: &str) -> usize {
 fn rank_candidates(
     input: &str,
     learning: Option<&Learning>,
-    candidates: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
 ) -> Vec<Candidate> {
-    let counts = match learning {
-        Some(learning) => learning.counts(input, &candidates),
-        None => vec![0; candidates.len()],
-    };
-    let mut ranked: Vec<_> = candidates.into_iter().zip(counts).collect();
-    for (candidate, count) in &mut ranked {
-        if *count > 0 {
-            candidate.source = CandidateSource::User;
-        }
-    }
     let class = |candidate: &Candidate| {
         if candidate.consumed == input.len() {
             if candidate.source != CandidateSource::Completion && !candidate.source.is_correction()
@@ -295,13 +285,25 @@ fn rank_candidates(
             0
         }
     };
-    ranked.sort_by(|(a, ac), (b, bc)| {
+    let compare = |a: &Candidate, b: &Candidate, ac: u32, bc: u32| {
         class(b)
             .cmp(&class(a))
             .then(b.consumed.cmp(&a.consumed))
-            .then(bc.cmp(ac))
+            .then(bc.cmp(&ac))
             .then(b.score.total_cmp(&a.score))
-    });
+    };
+    let Some(learning) = learning else {
+        candidates.sort_by(|a, b| compare(a, b, 0, 0));
+        return candidates;
+    };
+    let counts = learning.counts(input, &candidates);
+    let mut ranked: Vec<_> = candidates.into_iter().zip(counts).collect();
+    for (candidate, count) in &mut ranked {
+        if *count > 0 {
+            candidate.source = CandidateSource::User;
+        }
+    }
+    ranked.sort_by(|(a, ac), (b, bc)| compare(a, b, *ac, *bc));
     ranked.into_iter().map(|(candidate, _)| candidate).collect()
 }
 

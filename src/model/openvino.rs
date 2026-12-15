@@ -10,7 +10,8 @@ use std::{
     sync::Mutex,
 };
 
-const BATCH: usize = 9;
+mod tree;
+
 pub(super) const CONTEXT: usize = 64;
 
 /// The IR prepared from one exact source model.
@@ -22,11 +23,24 @@ struct Metadata {
     bin_sha256: String,
 }
 
+type Index = HashMap<char, i32>;
+
+// Shared by search and reranking. 224 rows occupy ~8 MiB at 9,506 tokens.
+const CACHE_ROWS: usize = 7 * tree::ROWS;
+
 pub(super) struct Ranker {
     request: InferRequest,
+    index: Index,
     tokens: Tensor,
+    positions: Tensor,
     mask: Tensor,
-    index: HashMap<char, i64>,
+    rows: Tensor,
+    output: Tensor,
+    vocab: usize,
+    context: Vec<i32>,
+    cache: HashMap<String, usize>,
+    scores: Vec<f32>,
+    free: Vec<usize>,
 }
 
 fn checked_bytes(path: &Path, expected: &str) -> Result<Vec<u8>> {
@@ -35,6 +49,32 @@ fn checked_bytes(path: &Path, expected: &str) -> Result<Vec<u8>> {
         return Err(format!("{}: SHA-256 does not match ranker metadata", path.display()).into());
     }
     Ok(bytes)
+}
+
+fn vocabulary(path: &Path, expected: &str) -> Result<Vec<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut length = [0; 8];
+    file.read_exact(&mut length)?;
+    let size = u64::from_le_bytes(length);
+    if size > file.metadata()?.len().saturating_sub(8) {
+        return Err("truncated safetensors header".into());
+    }
+    let mut header = vec![0; usize::try_from(size)?];
+    file.read_exact(&mut header)?;
+    // The accelerator needs only the vocabulary, but must authenticate every source byte.
+    let mut hash = Sha256::new();
+    hash.update(length);
+    hash.update(&header);
+    std::io::copy(&mut file, &mut hash)?;
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err("SHA-256 does not match ranker metadata".into());
+    }
+    let metadata: Value = serde_json::from_slice(&header)?;
+    Ok(serde_json::from_str(
+        metadata["__metadata__"]["vocab"]
+            .as_str()
+            .ok_or("source model has no vocabulary")?,
+    )?)
 }
 
 impl Ranker {
@@ -48,40 +88,24 @@ impl Ranker {
         let path = source.with_extension("openvino.json");
         let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let info: Metadata = serde_json::from_slice(&bytes)?;
-        if info.format != "yanliu-ranker-ir-v1" {
-            return Err(format!("{}: unsupported OpenVINO ranker metadata", path.display()).into());
+        if info.format != "yanliu-tree-ir-v2" {
+            return Err(format!(
+                "{}: expected yanliu-tree-ir-v2, got {:?}",
+                path.display(),
+                info.format
+            )
+            .into());
         }
-        let index = {
-            let model = checked_bytes(source, &info.source_sha256)?;
-            let length = u64::from_le_bytes(
-                model
-                    .get(..8)
-                    .ok_or("truncated safetensors header")?
-                    .try_into()?,
-            );
-            let header: Value = serde_json::from_slice(
-                model
-                    .get(8..)
-                    .and_then(|rest| rest.get(..usize::try_from(length).ok()?))
-                    .ok_or("truncated safetensors header")?,
-            )?;
-            let vocab: Vec<String> = serde_json::from_str(
-                header["__metadata__"]["vocab"]
-                    .as_str()
-                    .ok_or("source model has no vocabulary")?,
-            )?;
+        let (index, vocab_size) = {
+            let vocab = vocabulary(source, &info.source_sha256)
+                .map_err(|e| format!("{}: {e}", source.display()))?;
             // Reserved tokens such as `<pad>` never match a character, as on CPU.
-            vocab
+            let index = vocab
                 .iter()
                 .enumerate()
-                .filter_map(|(token, text)| {
-                    let mut chars = text.chars();
-                    match (chars.next(), chars.next()) {
-                        (Some(ch), None) => Some((ch, token as i64)),
-                        _ => None,
-                    }
-                })
-                .collect()
+                .filter_map(|(token, text)| text.parse::<char>().ok().map(|ch| (ch, token as i32)))
+                .collect();
+            (index, vocab.len())
         };
         let xml = checked_bytes(&source.with_extension("xml"), &info.xml_sha256)?;
         let library = runtime_dir.join("libopenvino_c.so");
@@ -130,107 +154,46 @@ impl Ranker {
         }
         let model = core.read_model_from_buffer(&xml, Some(&weights))?;
         drop(xml);
-        if model.get_inputs_len()? != 2 || model.get_outputs_len()? != 1 {
-            return Err("ranker IR must have two inputs and one output".into());
+        let inputs = tree::INPUTS;
+        if model.get_inputs_len()? != inputs.len() || model.get_outputs_len()? != 1 {
+            return Err("ranker IR has unexpected port count".into());
         }
-        for (i, name, element, shape) in [
-            (
-                0,
-                "tokens",
-                ElementType::I64,
-                [BATCH as i64, CONTEXT as i64],
-            ),
-            (
-                1,
-                "target_mask",
-                ElementType::F32,
-                [BATCH as i64, CONTEXT as i64 - 1],
-            ),
-        ] {
+        for (i, &(name, ty, shape)) in inputs.iter().enumerate() {
             let port = model.get_input_by_index(i)?;
             if port.get_name()? != name
-                || port.get_element_type()? != element
+                || port.get_element_type()? != ty
                 || port.get_shape()?.get_dimensions() != shape
             {
-                return Err(
-                    format!("ranker IR input {i} must be {name} {element:?} {shape:?}").into(),
-                );
+                return Err(format!("ranker IR input {i} must be {name} {ty:?} {shape:?}").into());
             }
         }
         let mut compiled = core.compile_model(&model, device)?;
-        // Inference reads the output buffer as f32, so check the artifact the device compiled.
         let output = compiled.get_output()?;
+        let expected = [tree::ROWS as i64, vocab_size as i64];
         if output.get_element_type()? != ElementType::F32
-            || output.get_shape()?.get_dimensions() != [BATCH as i64]
+            || output.get_shape()?.get_dimensions() != expected
         {
-            return Err("ranker IR output must be f32[9]".into());
+            return Err(format!("ranker IR output must be f32{expected:?}").into());
         }
-        let mut request = compiled.create_infer_request()?;
-        let tokens = Tensor::new(
-            ElementType::I64,
-            &Shape::new(&[BATCH as i64, CONTEXT as i64])?,
-        )?;
-        let mask = Tensor::new(
-            ElementType::F32,
-            &Shape::new(&[BATCH as i64, CONTEXT as i64 - 1])?,
-        )?;
-        request.set_tensor("tokens", &tokens)?;
-        request.set_tensor("target_mask", &mask)?;
+        let request = compiled.create_infer_request()?;
         Ok(Self {
+            tokens: request.get_tensor("tokens")?,
+            positions: request.get_tensor("positions")?,
+            mask: request.get_tensor("mask")?,
+            rows: request.get_tensor("rows")?,
+            output: request.get_output_tensor()?,
             request,
-            tokens,
-            mask,
             index,
+            vocab: vocab_size,
+            context: Vec::new(),
+            cache: HashMap::new(),
+            scores: vec![0.; CACHE_ROWS * vocab_size],
+            free: Vec::with_capacity(CACHE_ROWS),
         })
     }
 
     pub(super) fn contains_character(&self, character: char) -> bool {
         self.index.contains_key(&character)
-    }
-
-    pub(super) fn log_probabilities(
-        &mut self,
-        context: &str,
-        candidates: &[&str],
-    ) -> Result<Vec<f32>> {
-        encode(
-            &self.index,
-            context,
-            candidates,
-            self.tokens.get_data_mut::<i64>()?,
-            self.mask.get_data_mut::<f32>()?,
-        );
-        self.request.infer()?;
-        Ok(self.request.get_output_tensor()?.get_data::<f32>()?[..candidates.len()].to_vec())
-    }
-}
-
-/// Callers pass at most nine nonempty candidates shorter than the window; only context is trimmed.
-fn encode(
-    index: &HashMap<char, i64>,
-    context: &str,
-    candidates: &[&str],
-    tokens: &mut [i64],
-    mask: &mut [f32],
-) {
-    let longest = candidates
-        .iter()
-        .map(|text| text.chars().count())
-        .max()
-        .unwrap_or(0);
-    let context: Vec<_> = context.chars().collect();
-    let context = &context[context.len().saturating_sub(CONTEXT - longest - 1)..];
-    tokens.fill(0);
-    mask.fill(0.0);
-    for (row, candidate) in candidates.iter().enumerate() {
-        let row_tokens = &mut tokens[row * CONTEXT..(row + 1) * CONTEXT];
-        row_tokens[0] = 2;
-        for (position, ch) in context.iter().copied().chain(candidate.chars()).enumerate() {
-            row_tokens[position + 1] = index.get(&ch).copied().unwrap_or(1);
-            if position >= context.len() {
-                mask[row * (CONTEXT - 1) + position] = 1.0;
-            }
-        }
     }
 }
 
@@ -239,35 +202,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encoding_keeps_complete_candidates_and_trims_only_context() {
-        let index = HashMap::from([('甲', 3), ('乙', 4), ('丙', 5)]);
-        let mut tokens = [0; BATCH * CONTEXT];
-        let mut mask = [0.0; BATCH * (CONTEXT - 1)];
-        encode(
-            &index,
-            &"甲".repeat(100),
-            &["乙丙", "乙"],
-            &mut tokens,
-            &mut mask,
-        );
-        assert_eq!(&tokens[61..64], &[3, 4, 5]);
-        assert_eq!(&tokens[CONTEXT + 61..CONTEXT + 64], &[3, 4, 0]);
-        assert_eq!(&mask[61..63], &[1.0, 1.0]);
-        assert_eq!(&mask[63 + 61..63 + 63], &[1.0, 0.0]);
-    }
-
-    #[test]
     fn selected_model_source_hash_is_checked() {
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("data/models/sentence-model.safetensors");
-        assert!(checked_bytes(&source, &"0".repeat(64)).is_err());
+        assert!(vocabulary(&source, &"0".repeat(64)).is_err());
     }
 
     #[test]
-    #[ignore = "requires local GPU/NPU and pinned runtime; set YANLIU_TEST_DEVICE"]
+    #[ignore = "requires local GPU/NPU and pinned runtime; set YANLIU_MODEL_DIR and YANLIU_TEST_DEVICE"]
     fn actual_accelerator_matches_cpu_candidate_scores() {
-        let source =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("data/models/sentence-model.safetensors");
+        let dir = std::env::var_os("YANLIU_MODEL_DIR")
+            .expect("set YANLIU_MODEL_DIR to a yanliu-tree-ir-v2 export");
+        let source = PathBuf::from(dir).join("sentence-model.safetensors");
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/runtime");
         let device =
             std::env::var("YANLIU_TEST_DEVICE").expect("set YANLIU_TEST_DEVICE=gpu or npu");
@@ -275,14 +221,33 @@ mod tests {
         let mut cpu = chinese_ime_lm::Reranker::new(std::sync::Arc::new(
             chinese_ime_lm::SentenceModel::load(&std::fs::read(&source).unwrap()).unwrap(),
         ));
-        for (context, candidates) in [
-            ("我去", vec!["现", "西安"]),
-            ("请检查", vec!["编译错误", "边译错误", "编译", "变异"]),
-        ] {
-            let actual = ranker.log_probabilities(context, &candidates).unwrap();
-            let expected = cpu
-                .log_probabilities(context, &candidates, || true)
+        let long = ["甲", "乙", "丙", "丁", "人", "我"].map(|s| s.repeat(63));
+        let texts = long.each_ref().map(String::as_str);
+        let full = "今天".repeat(40);
+        let mut checks = 0;
+        assert!(
+            ranker
+                .log_probabilities(&full, &texts, || {
+                    checks += 1;
+                    checks < 3
+                })
+                .unwrap()
+                .is_none()
+        );
+        let cases: [(&str, &[&str]); 5] = [
+            ("我去", &["现", "西安"]),
+            ("请检查", &["编译错误", "边译错误", "编译", "变异"]),
+            (&full, &texts),
+            (&full, &["编译错误", "边译错误", "编译", "变异"]),
+            ("请检查", &["编译错误", "编译", "边译错误"]),
+        ];
+        for (context, candidates) in cases {
+            let actual = ranker
+                .log_probabilities(context, candidates, || true)
+                .unwrap()
                 .unwrap();
+            let expected = cpu.log_probabilities(context, candidates, || true).unwrap();
+            assert_eq!(actual.len(), expected.len());
             for (actual, expected) in actual.iter().zip(&expected) {
                 assert!(
                     (actual - expected).abs() < if device == "gpu" { 0.0001 } else { 0.03 },

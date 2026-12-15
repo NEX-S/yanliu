@@ -32,26 +32,32 @@ impl Row {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     version: u32,
-    rows: Vec<Row>,
-    adapter: Option<Vec<f32>>,
-    updates: u64,
-}
-
-#[derive(Default)]
-struct State {
     // The persisted order also serves as a borrowed-key index for per-key lookups.
     rows: Vec<Row>,
     adapter: Option<Vec<f32>>,
     updates: u64,
+}
+
+struct State {
+    snapshot: Snapshot,
     revision: u64,
     stopped: bool,
 }
 
-impl State {
+impl Snapshot {
+    fn empty() -> Self {
+        Self {
+            version: VERSION,
+            rows: Vec::new(),
+            adapter: None,
+            updates: 0,
+        }
+    }
+
     fn find(&self, input: &str, text: &str) -> Result<usize, usize> {
         self.rows
             .binary_search_by(|row| row.key().cmp(&(input, text)))
@@ -113,17 +119,21 @@ pub struct Learning {
 }
 
 impl Learning {
-    fn with_state(contextual: bool, state: State) -> Self {
+    fn with_snapshot(contextual: bool, snapshot: Snapshot) -> Self {
         Self {
             contextual,
-            state: Mutex::new(state),
+            state: Mutex::new(State {
+                snapshot,
+                revision: 0,
+                stopped: false,
+            }),
             ready: Condvar::new(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new(contextual: bool) -> Self {
-        Self::with_state(contextual, State::default())
+        Self::with_snapshot(contextual, Snapshot::empty())
     }
 
     #[cfg(test)]
@@ -141,7 +151,7 @@ impl Learning {
 
     /// Recall previously confirmed raw prefixes without changing dictionary candidate identities.
     pub(crate) fn recall(&self, input: &str, candidates: &[Candidate]) -> Vec<Candidate> {
-        let state = self.lock();
+        let state = &self.lock().snapshot;
         if state.rows.is_empty() {
             return Vec::new();
         }
@@ -198,7 +208,7 @@ impl Learning {
         input: &str,
         candidates: impl IntoIterator<Item = &'a Candidate>,
     ) -> Vec<u32> {
-        let state = self.lock();
+        let state = &self.lock().snapshot;
         candidates
             .into_iter()
             .map(|c| {
@@ -217,23 +227,19 @@ impl Learning {
         candidates: impl IntoIterator<Item = &'a Candidate>,
     ) -> Vec<f32> {
         let candidates = candidates.into_iter();
-        if self.lock().parameters(input).is_none() {
+        if self.lock().snapshot.parameters(input).is_none() {
             return candidates.map(|_| 0.0).collect();
         }
         let rows: Vec<_> = candidates
             .map(|c| features(&input[..c.consumed], context, &c.text, None))
             .collect();
         // A concurrent choice may evict this input during feature work.
-        let state = self.lock();
+        let state = &self.lock().snapshot;
         let Some(adapter) = state.parameters(input) else {
             return vec![0.0; rows.len()];
         };
         rows.iter()
-            .map(|row| {
-                row.iter()
-                    .map(|&(index, value)| adapter[index] * value)
-                    .sum()
-            })
+            .map(|row| personal_score(adapter, row))
             .collect()
     }
 
@@ -255,81 +261,65 @@ impl Learning {
         let raw = &input[..chosen.consumed];
         // Only candidates shown above the choice for the same raw input and correction class were
         // passed over in its favour.
-        let rejected: Vec<_> = if self.contextual {
-            candidates[..selected]
-                .iter()
-                .enumerate()
-                .filter_map(|(index, c)| {
-                    (c.consumed == chosen.consumed
-                        && c.source != CandidateSource::Completion
-                        && c.source.is_correction() == chosen.source.is_correction())
-                    .then_some(index)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let prior = prior.filter(|prior| {
-            !rejected.is_empty()
-                && chosen.consumed == input.len()
-                && !chosen.source.is_correction()
-                && prior.iter().any(|&(index, _)| index == selected)
-                && rejected
-                    .iter()
-                    .any(|index| prior.iter().any(|(scored, _)| scored == index))
-        });
-        let prior_rows: Vec<_> = prior
-            .into_iter()
-            .flatten()
-            .map(|&(index, _)| {
-                let mut contextual = Vec::new();
-                let forward =
-                    features(raw, context, &candidates[index].text, Some(&mut contextual));
-                (forward, contextual)
-            })
-            .collect();
-        let chosen_features = if prior.is_none() && !rejected.is_empty() {
-            features(raw, context, &chosen.text, None)
-        } else {
-            Vec::new()
-        };
-        let rejected_rows: Vec<_> = if prior.is_none() {
-            rejected
-                .iter()
-                .map(|&index| features(raw, context, &candidates[index].text, None))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let rejected = |i: usize| i < selected && candidates[i].competes_with(chosen, raw);
+        let learn_context = self.contextual && selected > 0;
+        let prior = prior
+            .filter(|_| learn_context && chosen.converts(input) && !chosen.source.is_correction())
+            .and_then(|prior| {
+                let selected_row = prior.iter().position(|&(i, _)| i == selected)?;
+                if !prior.iter().any(|&(i, _)| rejected(i)) {
+                    return None;
+                }
+                let mut rows = Vec::with_capacity(prior.len());
+                for &(index, _) in prior {
+                    let mut contextual = Vec::new();
+                    let forward =
+                        features(raw, context, &candidates[index].text, Some(&mut contextual));
+                    rows.push((forward, contextual));
+                }
+                Some((prior, selected_row, rows))
+            });
+        let mut change = None;
+        if learn_context && prior.is_none() {
+            let rivals: Vec<_> = (0..selected).filter(|&i| rejected(i)).collect();
+            if !rivals.is_empty() {
+                // Without model feedback the entire update is independent of the shared state.
+                let mut delta = vec![0.0; FEATURES];
+                for (index, value) in features(raw, context, &chosen.text, None) {
+                    delta[index] += 0.5 * value;
+                }
+                let rate = 0.5 / rivals.len() as f32;
+                for rival in rivals {
+                    for (index, value) in features(raw, context, &candidates[rival].text, None) {
+                        delta[index] -= rate * value;
+                    }
+                }
+                change = Some(delta);
+            }
+        }
+
         let mut state = self.lock();
         if state.stopped {
             return false;
         }
-        state.record_count(raw, &chosen.text);
+        let snapshot = &mut state.snapshot;
+        snapshot.record_count(raw, &chosen.text);
         if let Some((raw, text)) = joined {
-            state.record_count(raw, text);
+            snapshot.record_count(raw, text);
         }
-        let change = if rejected.is_empty() {
-            None
-        } else if let Some(prior) = prior {
-            let selected_row = prior
-                .iter()
-                .position(|&(index, _)| index == selected)
-                .expect("selected candidate has a prior");
+        if let Some((prior, selected_row, prior_rows)) = &prior {
             let personal: Vec<f32> = prior_rows
                 .iter()
                 .map(|(forward, _)| {
-                    state.adapter.as_ref().map_or(0.0, |adapter| {
-                        forward
-                            .iter()
-                            .map(|&(index, value)| adapter[index] * value)
-                            .sum()
-                    })
+                    snapshot
+                        .adapter
+                        .as_ref()
+                        .map_or(0.0, |adapter| personal_score(adapter, forward))
                 })
                 .collect();
             let counts: Vec<_> = prior
                 .iter()
-                .map(|&(index, _)| state.count(raw, &candidates[index].text).unwrap_or(0))
+                .map(|&(index, _)| snapshot.count(raw, &candidates[index].text).unwrap_or(0))
                 .collect();
             // A recorded full choice participates as a User candidate on the next ranking.
             let (scores, _, margin) = crate::model::fuse_scores(
@@ -344,62 +334,56 @@ impl Learning {
             let (opponent, rival) = scores
                 .iter()
                 .enumerate()
-                .filter(|(_, score)| rejected.contains(&score.index))
+                .filter(|(_, score)| rejected(score.index))
                 .max_by(|(_, a), (_, b)| a.total.total_cmp(&b.total))
                 .expect("a rejected candidate has a prior");
-            let (selected_features, selected_context) = &prior_rows[selected_row];
-            let (opponent_features, opponent_context) = &prior_rows[opponent];
-            let mut direction = vec![0.0; FEATURES];
-            for &(index, value) in selected_features {
-                direction[index] += value;
-            }
-            for &(index, value) in opponent_features {
-                direction[index] -= value;
-            }
-            let mut change = vec![0.0; FEATURES];
-            for &(index, value) in selected_context {
-                change[index] += value;
-            }
-            for &(index, value) in opponent_context {
-                change[index] -= value;
-            }
-            let slope: f32 = direction.iter().zip(&change).map(|(d, q)| d * q).sum();
-            let norm_direction: f32 = direction.iter().map(|value| value * value).sum();
-            let norm_context: f32 = change.iter().map(|value| value * value).sum();
-            let loss = (margin + rival.total - scores[selected_row].total).max(0.0);
-            if loss == 0.0 || slope <= 0.0 || norm_context == 0.0 {
-                None
-            } else {
-                let rate = (loss / slope).min(0.5 * (norm_direction / norm_context).sqrt());
-                for value in &mut change {
-                    *value *= rate;
-                }
-                Some(change)
-            }
-        } else {
-            let mut change = vec![0.0; FEATURES];
-            for &(index, value) in &chosen_features {
-                change[index] += 0.5 * value;
-            }
-            let rate = 0.5 / rejected.len() as f32;
-            for row in rejected_rows {
-                for (index, value) in row {
-                    change[index] -= rate * value;
+            let loss = margin + rival.total - scores[*selected_row].total;
+            if loss > 0.0 {
+                let (selected_features, selected_context) = &prior_rows[*selected_row];
+                let (opponent_features, opponent_context) = &prior_rows[opponent];
+                let direction = difference(selected_features, opponent_features);
+                let mut delta = difference(selected_context, opponent_context);
+                let slope: f32 = direction.iter().zip(&delta).map(|(d, q)| d * q).sum();
+                let norm_context: f32 = delta.iter().map(|value| value * value).sum();
+                if slope > 0.0 && norm_context > 0.0 {
+                    let norm_direction: f32 = direction.iter().map(|value| value * value).sum();
+                    let rate = (loss / slope).min(0.5 * (norm_direction / norm_context).sqrt());
+                    for value in &mut delta {
+                        *value *= rate;
+                    }
+                    change = Some(delta);
                 }
             }
-            Some(change)
-        };
+        }
         if let Some(change) = change {
-            let adapter = state.adapter.get_or_insert_with(|| vec![0.0; FEATURES]);
+            let adapter = snapshot.adapter.get_or_insert_with(|| vec![0.0; FEATURES]);
             for (weight, change) in adapter.iter_mut().zip(change) {
                 *weight = (*weight + change).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
             }
-            state.updates = state.updates.saturating_add(1);
+            snapshot.updates = snapshot.updates.saturating_add(1);
         }
         state.revision += 1;
+        drop(state);
         self.ready.notify_one();
         true
     }
+}
+
+fn personal_score(adapter: &[f32], row: &[(usize, f32)]) -> f32 {
+    row.iter()
+        .map(|&(index, value)| adapter[index] * value)
+        .sum()
+}
+
+fn difference(chosen: &[(usize, f32)], rival: &[(usize, f32)]) -> Vec<f32> {
+    let mut delta = vec![0.0; FEATURES];
+    for &(index, value) in chosen {
+        delta[index] += value;
+    }
+    for &(index, value) in rival {
+        delta[index] -= value;
+    }
+    delta
 }
 
 fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
@@ -408,16 +392,12 @@ fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
     })
 }
 
-fn grams(text: &[char], maximum: usize) -> Vec<u64> {
-    let mut result = Vec::new();
-    for length in 1..=maximum.min(text.len()) {
-        for window in text.windows(length) {
-            result.push(hash(
-                window.iter().flat_map(|ch| (*ch as u32).to_le_bytes()),
-            ));
-        }
-    }
-    result
+fn hash_chars(text: &[char]) -> u64 {
+    hash(text.iter().flat_map(|ch| (*ch as u32).to_le_bytes()))
+}
+
+fn grams(text: &[char], maximum: usize) -> impl Iterator<Item = u64> {
+    (1..=maximum.min(text.len())).flat_map(move |length| text.windows(length).map(hash_chars))
 }
 
 /// Signed hashing preserves raw ASCII identity and bounds the feature vector. Stored parameters
@@ -432,16 +412,9 @@ fn features(
     let text: Vec<char> = text.chars().collect();
     let mut context: Vec<char> = context.chars().rev().take(32).collect();
     context.reverse();
-    let input_grams = grams(&input, 3);
-    let text_grams = grams(&text, 3);
-    let context_grams = grams(&context, 2);
-    let input_id = hash(input.iter().flat_map(|ch| (*ch as u32).to_le_bytes()));
-    let text_id = hash(text.iter().flat_map(|ch| (*ch as u32).to_le_bytes()));
-    let context_id = hash(
-        context[context.len().saturating_sub(8)..]
-            .iter()
-            .flat_map(|ch| (*ch as u32).to_le_bytes()),
-    );
+    let input_id = hash_chars(&input);
+    let text_id = hash_chars(&text);
+    let context_id = hash_chars(&context[context.len().saturating_sub(8)..]);
     let mut values = [0.0_f32; FEATURES];
     let mut context_values = context_out.as_ref().map(|_| vec![0.0_f32; FEATURES]);
     let mut add = |family: u8, left: u64, right: u64| {
@@ -460,45 +433,45 @@ fn features(
             values[index] += sign;
         }
     };
-    for gram in input_grams {
+    for gram in grams(&input, 3) {
         add(0, gram, 0);
         add(3, gram, text_id);
     }
-    for gram in text_grams {
+    for gram in grams(&text, 3) {
         add(1, gram, 0);
         add(4, input_id, gram);
         if !context.is_empty() {
             add(6, context_id, gram);
         }
     }
-    for gram in context_grams {
+    for gram in grams(&context, 2) {
         add(2, gram, 0);
         // Pair grams with phrase identity instead of a quadratic gram cross product.
         add(5, gram, text_id);
     }
     let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
     // Context contributions share the full forward norm and the existing weight buckets.
-    if let Some((output, values)) = context_out.zip(context_values) {
-        *output = values
-            .into_iter()
+    let normalized = |values: &[f32]| {
+        values
+            .iter()
             .enumerate()
-            .filter_map(|(index, value)| (value != 0.0).then_some((index, value / norm)))
-            .collect();
+            .filter(|&(_, &value)| value != 0.0)
+            .map(|(index, &value)| (index, value / norm))
+            .collect()
+    };
+    if let Some((output, contextual)) = context_out.zip(context_values) {
+        *output = normalized(&contextual);
     }
-    values
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, value)| (value != 0.0).then_some((index, value / norm)))
-        .collect()
+    normalized(&values)
 }
 
-impl State {
+impl Snapshot {
     /// The snapshot is an external file that may be damaged; validate it once here.
     fn load(path: &Path) -> io::Result<Self> {
         let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason);
         let read = || -> io::Result<Self> {
             match fs::metadata(path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::empty()),
                 Err(error) => return Err(error),
                 // Opening a FIFO would block startup.
                 Ok(metadata) if !metadata.is_file() => {
@@ -509,16 +482,15 @@ impl State {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             let bytes = fs::read(path)?;
             // Earlier releases persisted only explicit-choice rows as an array.
-            let snapshot = if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
-                Snapshot {
-                    version: VERSION,
-                    rows: serde_json::from_slice(&bytes)?,
-                    adapter: None,
-                    updates: 0,
-                }
-            } else {
-                serde_json::from_slice::<Snapshot>(&bytes)?
-            };
+            let mut snapshot =
+                if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
+                    Self {
+                        rows: serde_json::from_slice(&bytes)?,
+                        ..Self::empty()
+                    }
+                } else {
+                    serde_json::from_slice::<Self>(&bytes)?
+                };
             if snapshot.version != VERSION {
                 return Err(invalid("unsupported version"));
             }
@@ -531,8 +503,7 @@ impl State {
             if snapshot.rows.len() > MAX_ROWS {
                 return Err(invalid("too many learning rows"));
             }
-            let mut rows = snapshot.rows;
-            for row in &rows {
+            for row in &snapshot.rows {
                 if row.input.is_empty()
                     || row.input.len() > MAX_INPUT_BYTES
                     || !row
@@ -545,27 +516,14 @@ impl State {
                     return Err(invalid("invalid learning row"));
                 }
             }
+            let rows = &mut snapshot.rows;
             rows.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
             if rows.windows(2).any(|pair| pair[0].key() == pair[1].key()) {
                 return Err(invalid("duplicate learning row"));
             }
-            Ok(Self {
-                rows,
-                adapter: snapshot.adapter,
-                updates: snapshot.updates,
-                ..Self::default()
-            })
+            Ok(snapshot)
         };
         read().map_err(|error| at("load learning snapshot", path, error))
-    }
-
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            version: VERSION,
-            rows: self.rows.clone(),
-            adapter: self.adapter.clone(),
-            updates: self.updates,
-        }
     }
 }
 
@@ -636,7 +594,7 @@ fn unlock(lock: File, directory: &Path) -> io::Result<()> {
 /// Read the persisted preferences with the same validation as service startup.
 pub fn list(directory: &Path) -> io::Result<serde_json::Value> {
     let path = directory.join("learning.json");
-    let state = State::load(&path)?;
+    let state = Snapshot::load(&path)?;
     Ok(serde_json::json!({
         "path": path,
         "rows": state.rows,
@@ -650,10 +608,7 @@ pub fn list(directory: &Path) -> io::Result<serde_json::Value> {
 /// Replace even a damaged snapshot, excluding any live persistence owner.
 pub fn clear(directory: &Path) -> io::Result<()> {
     let lock = lock_directory(directory)?;
-    write_snapshot(
-        &directory.join("learning.json"),
-        &State::default().snapshot(),
-    )?;
+    write_snapshot(&directory.join("learning.json"), &Snapshot::empty())?;
     unlock(lock, directory)
 }
 
@@ -690,7 +645,7 @@ impl LearningWriter {
         let lock = lock_directory(directory)?;
         let directory = directory.to_owned();
         let path = directory.join("learning.json");
-        let learning = Arc::new(Learning::with_state(contextual, State::load(&path)?));
+        let learning = Arc::new(Learning::with_snapshot(contextual, Snapshot::load(&path)?));
         let shared = learning.clone();
         let thread = thread::Builder::new()
             .name("yanliu-learning".into())
@@ -710,14 +665,14 @@ impl LearningWriter {
 
     /// Save any remaining change and stop; later choices are refused.
     pub fn finish(&mut self) -> io::Result<()> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
         self.learning.lock().stopped = true;
-        self.learning.ready.notify_all();
-        match self.thread.take() {
-            Some(thread) => thread
-                .join()
-                .map_err(|_| io::Error::other("learning writer panicked"))?,
-            None => Ok(()),
-        }
+        self.learning.ready.notify_one();
+        thread
+            .join()
+            .map_err(|_| io::Error::other("learning writer panicked"))?
     }
 }
 
@@ -745,11 +700,10 @@ fn persist(learning: &Learning, path: &Path) -> io::Result<()> {
             .ready
             .wait_timeout_while(state, SAVE_DELAY, |state| !state.stopped)
             .expect("learning state poisoned");
-        let revision = state.revision;
-        let snapshot = state.snapshot();
+        saved = state.revision;
+        let snapshot = state.snapshot.clone();
         drop(state);
         write_snapshot(path, &snapshot)?;
-        saved = revision;
     }
 }
 
@@ -795,7 +749,7 @@ mod tests {
     }
 
     fn count(learning: &Learning, input: &str, text: &str) -> Option<u32> {
-        learning.lock().count(input, text)
+        learning.lock().snapshot.count(input, text)
     }
 
     #[test]
@@ -816,7 +770,7 @@ mod tests {
             }
             let prior = [(0, -10.0), (1, -0.2), (2, selected_language)];
             let old = vec![0.001; FEATURES];
-            learning.lock().adapter = Some(old.clone());
+            learning.lock().snapshot.adapter = Some(old.clone());
             let (rows, context_rows): (Vec<_>, Vec<_>) = candidates
                 .iter()
                 .map(|candidate| {
@@ -863,7 +817,7 @@ mod tests {
                 assert!(rate < budget);
             }
             assert!(learning.record_choice(input, context, &candidates, 2, None, Some(&prior)));
-            let state = learning.lock();
+            let state = &learning.lock().snapshot;
             assert_eq!(state.count(input, "开原"), Some(1));
             assert_eq!(state.updates, 1);
             let mut actual_norm_squared = 0.0;
@@ -888,7 +842,7 @@ mod tests {
         let candidates = [candidate("你", 2), candidate("泥", 2), candidate("拟", 2)];
         let prior = [(0, -1.0), (1, -1.2), (2, -20.0)];
         assert!(learning.record_choice("ni", "道路上的", &candidates, 1, None, Some(&prior)));
-        let state = learning.lock();
+        let state = &learning.lock().snapshot;
         assert_eq!(state.count("ni", "泥"), Some(1));
         assert_eq!(state.updates, 0);
         assert!(state.adapter.is_none());
@@ -1065,13 +1019,13 @@ mod tests {
             candidate("泥", 3),
         ];
         assert!(learning.record_choice("ni'hao", "外部前文", &menu, 3, None, None));
-        assert_eq!(learning.lock().updates, 0);
+        assert_eq!(learning.lock().snapshot.updates, 0);
         assert_eq!(count(&learning, "ni'", "你"), Some(1));
-        assert!(learning.lock().adapter.is_none());
+        assert!(learning.lock().snapshot.adapter.is_none());
         assert!(learning.record_choice("ni'hao", "外部前文", &menu, 4, None, None));
-        assert_eq!(learning.lock().updates, 1);
+        assert_eq!(learning.lock().snapshot.updates, 1);
         assert!(learning.record_choice("ni'hao", "外部前文", &menu, 0, None, None));
-        assert_eq!(learning.lock().updates, 1);
+        assert_eq!(learning.lock().snapshot.updates, 1);
         assert_eq!(learning.revision(), 2);
     }
 
@@ -1082,12 +1036,12 @@ mod tests {
         let menu = [candidate("号", 3), candidate("好", 3)];
         assert!(ordinary.record_choice("hao", "你", &menu, 1, None, None));
         assert!(joined.record_choice("hao", "你", &menu, 1, Some(("nihao", "你好")), None));
-        let a = ordinary.lock();
-        let b = joined.lock();
+        assert_eq!(ordinary.revision(), joined.revision());
+        let a = &ordinary.lock().snapshot;
+        let b = &joined.lock().snapshot;
         assert_eq!(a.adapter, b.adapter);
         assert_eq!(a.updates, 1);
         assert_eq!(a.updates, b.updates);
-        assert_eq!(a.revision, b.revision);
         assert_eq!(a.count("hao", "好"), Some(1));
         assert_eq!(b.count("hao", "好"), Some(1));
         assert_eq!(a.count("nihao", "你好"), None);
@@ -1347,7 +1301,7 @@ mod tests {
         assert!(session.select(0).is_none());
         assert_eq!(session.input(), "ni");
         assert!(session.context().is_empty());
-        assert!(writer.learning.lock().rows.is_empty());
+        assert!(writer.learning.lock().snapshot.rows.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1404,11 +1358,11 @@ mod tests {
         }
         choose("词0000");
         choose("新");
-        assert_eq!(learning.lock().rows.len(), MAX_ROWS);
+        assert_eq!(learning.lock().snapshot.rows.len(), MAX_ROWS);
         assert_eq!(count(&learning, "ni", "词0000"), Some(2));
         assert_eq!(count(&learning, "ni", "词0001"), None);
         {
-            let mut state = learning.lock();
+            let state = &mut learning.lock().snapshot;
             let index = state.find("ni", "新").unwrap();
             state.rows[index].count = u32::MAX;
         }

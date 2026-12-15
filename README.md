@@ -92,6 +92,8 @@ done
 
 已有 CPU 安装？正常退出砚流服务后运行 `./packaging/install-local.sh --upgrade`，再重新加载服务。默认保留模型、配置和学习记录。用 `--rollback` 可回到上一版资产。详见[升级、回退与卸载](packaging/README.md)。
 
+有 Intel GPU 或 NPU 时，可以[导出与源模型匹配的共享前缀图并安装加速版](packaging/README.md)。加速版与 CPU 使用相同的拼音约束和候选预算；设备须显式指定，无法使用时会报错。
+
 ## 使用
 
 | 操作 | 按键 |

@@ -128,11 +128,6 @@ impl<'a> Iterator for Rows<'a> {
         self.records.size_hint()
     }
 }
-#[derive(Debug)]
-struct CompletionIndex {
-    entry: u32,
-    prefix_len: u16,
-}
 
 // Zero padding puts a short key before every extension of it.
 const PREFIX_STRIDES: [usize; 3] = [27 * 27, 27, 1];
@@ -162,7 +157,7 @@ pub struct Dictionary {
     strings: String,
     ends: Vec<u16>,
     /// Prefixes ending inside a final syllable, so querying "n" never visits words beginning with "na".
-    completions: Vec<CompletionIndex>,
+    completions: Vec<Vec<u32>>,
     /// Entry indices ordered by syllable initials, then weight.
     abbrev: Vec<u32>,
     /// Trie of every syllable spelling.
@@ -234,12 +229,17 @@ impl Dictionary {
                 && a.text(strings) == b.text(strings)
                 && a.ends(ends) == b.ends(ends)
         });
-        // Corrections expose the first matching reading, even for a text/weight tie.
-        self.entries.sort_unstable_by(|a, b| {
-            a.key(strings)
-                .cmp(b.key(strings))
-                .then_with(|| a.cmp_priority(b, strings))
-        });
+        // Corrections expose the first reading. Prefer the longer leading
+        // syllable on ties, independent of the order of unrelated spellings.
+        for rows in self
+            .entries
+            .chunk_by_mut(|a, b| a.key(strings) == b.key(strings))
+        {
+            rows.sort_unstable_by(|a, b| {
+                a.cmp_priority(b, strings)
+                    .then_with(|| b.ends(ends).cmp(a.ends(ends)))
+            });
+        }
         for (i, row) in self.entries.iter().enumerate() {
             let slot = bucket(row.key(strings).bytes());
             self.bucket_starts.resize(slot + 1, i as u32);
@@ -279,44 +279,45 @@ impl Dictionary {
         }
         syllables
     }
-    fn build_completions(&self) -> Vec<CompletionIndex> {
-        // In reverse lexical order each prefix follows all its extensions.
-        // Once the next key no longer shares it, the whole group is ready.
-        let mut groups: Vec<Vec<u32>> = Vec::new();
-        let mut completions = Vec::new();
-        for (index, record) in self.entries.iter().enumerate().rev() {
-            let key = record.key(&self.strings);
-            while groups.len() < key.len() {
-                groups.push(Vec::new());
+    fn build_completions(&self) -> Vec<Vec<u32>> {
+        // Every length is a sorted index of just the words ending in a
+        // partially typed final syllable. No need to repeat the prefix length.
+        let lengths = |record: &Record| {
+            let last = record
+                .ends(&self.ends)
+                .iter()
+                .rev()
+                .nth(1)
+                .copied()
+                .unwrap_or(0);
+            usize::from(last) + 1..usize::from(record.key_len)
+        };
+        let mut sizes = Vec::new();
+        for record in &self.entries {
+            let range = lengths(record);
+            if sizes.len() < range.end {
+                sizes.resize(range.end, 0);
             }
-            let ends = record.ends(&self.ends);
-            let last_start = ends.iter().rev().nth(1).copied().unwrap_or(0);
-            for group in &mut groups[usize::from(last_start)..key.len() - 1] {
+            for size in &mut sizes[range] {
+                *size += 1;
+            }
+        }
+        let mut by_len: Vec<Vec<u32>> = sizes.into_iter().map(Vec::with_capacity).collect();
+        for (index, record) in self.entries.iter().enumerate().rev() {
+            for group in &mut by_len[lengths(record)] {
                 group.push(index as u32);
             }
-
-            let next = self.entries[..index]
-                .last()
-                .map_or("", |r| r.key(&self.strings));
-            let shared = key
-                .bytes()
-                .zip(next.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            for len in (shared + 1..=key.len()).rev() {
-                let group = &mut groups[len - 1];
+        }
+        for (len, rows) in by_len.iter_mut().enumerate() {
+            let prefix = |i: u32| &self.entries[i as usize].key(&self.strings)[..len];
+            for group in rows.chunk_by_mut(|&a, &b| prefix(a) == prefix(b)) {
                 group.sort_unstable_by(|&a, &b| {
                     self.entries[b as usize].cmp_priority(&self.entries[a as usize], &self.strings)
                 });
-                completions.extend(group.drain(..).map(|entry| CompletionIndex {
-                    entry,
-                    prefix_len: len as u16,
-                }));
             }
+            rows.reverse();
         }
-        completions.reverse();
-        completions.shrink_to_fit();
-        completions
+        by_len
     }
     fn build_abbrev(&self) -> Vec<u32> {
         let mut keys: Vec<_> = (0..self.entries.len() as u32)
@@ -444,13 +445,14 @@ impl Dictionary {
         }
     }
     pub(crate) fn completions(&self, prefix: &str) -> impl Iterator<Item = Entry<'_>> {
-        let range = equal_range(&self.completions, |index| {
-            let key = self.entries[index.entry as usize].key(&self.strings);
-            key[..usize::from(index.prefix_len)].cmp(prefix)
+        let rows = self
+            .completions
+            .get(prefix.len())
+            .map_or(&[][..], Vec::as_slice);
+        let range = equal_range(rows, |&i| {
+            self.entries[i as usize].key(&self.strings)[..prefix.len()].cmp(prefix)
         });
-        self.completions[range]
-            .iter()
-            .map(|index| self.entry(index.entry))
+        rows[range].iter().map(|&index| self.entry(index))
     }
     /// Longest leading syllable, measured in bytes. Pinyin keys are ASCII.
     pub(crate) fn longest_syllable(&self, text: &str) -> Option<usize> {

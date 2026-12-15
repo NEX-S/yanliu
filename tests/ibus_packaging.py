@@ -240,43 +240,31 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         assert (previous / 'keep-custom.txt').read_text() == 'must not delete\n'
     (previous / 'keep-custom.txt').unlink()
 
-    # The historical launcher and manifest stay intact through upgrade, rollback and upgrade.
+    # Never execute or replace an unmanaged launcher or guess an old model selection.
     launcher = prefix / 'bin/yanliu-ibus'
-    legacy_launcher = f'#!/bin/sh\nset -eu\nexec "{share}/bin/yanliu-ibus" "$@"\n'.encode()
+    target = launcher.readlink()
     launcher.unlink()
-    launcher.write_bytes(legacy_launcher)
-    launcher.chmod(0o755)
     before_launcher_check = (share / 'installation.json').read_bytes()
-    foreign_launcher = b'#!/bin/sh\nset -eu\nexec "/usr/bin/other-input-method" "$@"\n'
-    for invalid in (foreign_launcher, legacy_launcher.replace(b'set -eu\n', b'set -eu\necho third-party\n')):
+    for invalid in (b'#!/bin/sh\necho third-party\n', f'#!/bin/sh\nset -eu\nexec "{target}" "$@"\n'.encode()):
         launcher.write_bytes(invalid)
+        launcher.chmod(0o755)
         result = install('--upgrade')
         assert result.returncode != 0 and 'does not point to the managed service' in result.stderr
         assert launcher.read_bytes() == invalid
         assert (share / 'installation.json').read_bytes() == before_launcher_check
         assert 'third-party' not in result.stdout, 'installer must not execute the launcher'
-    launcher.write_bytes(legacy_launcher)
-    record = json.loads(second_manifest)
-    provenance = share / 'models/provenance.json'
-    provenance.write_text('{"fixture":"historical"}\n')
-    record['files']['models/provenance.json'] = hashlib.sha256(provenance.read_bytes()).hexdigest()
+    launcher.unlink()
+    launcher.symlink_to(target)
+    record = json.loads(before_launcher_check)
     record['selected_model'] = record.pop('model')['source_path']
     record['model_provenance'] = 'models/provenance.json'
     (share / 'installation.json').write_text(json.dumps(record))
-    result = install('--upgrade')
-    assert result.returncode == 0, result.stderr
-    assert json.loads((previous / 'installation.json').read_text()) == record
-    current = json.loads((share / 'installation.json').read_text())
-    assert current['selected_model'] == record['selected_model']
-    assert current['model_provenance'] == 'models/provenance.json'
-    assert provenance.read_text() == '{"fixture":"historical"}\n'
-    assert launcher.read_bytes() == legacy_launcher and launcher.stat().st_mode & 0o7777 == 0o755
-    for action in ('--rollback', '--upgrade'):
+    for action in ('--upgrade', '--rollback'):
         result = install(action)
-        assert result.returncode == 0, result.stderr
-        assert launcher.read_bytes() == legacy_launcher and launcher.stat().st_mode & 0o7777 == 0o755
-    assert json.loads((previous / 'installation.json').read_text()) == record
-    assert_preserved()
+        assert result.returncode != 0 and 'unsupported installation manifest fields' in result.stderr
+        assert json.loads((share / 'installation.json').read_text()) == record
+        assert_preserved()
+    (share / 'installation.json').write_bytes(before_launcher_check)
     damaged = share / 'bin/yanliu-ibus'
     damaged.write_text('locally modified managed binary\n')
     result = install('--upgrade')
@@ -338,9 +326,11 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     for suffix in ('safetensors', 'xml', 'bin'):
         (ranker / f'sentence-model.{suffix}').parent.mkdir(exist_ok=True)
         (ranker / f'sentence-model.{suffix}').write_text(f'exported {suffix}\n')
-    (ranker / 'sentence-model.openvino.json').write_text(json.dumps({'format': 'yanliu-ranker-ir-v1', **{
+    metadata = ranker / 'sentence-model.openvino.json'
+    hashes = {
         field: hashlib.sha256((ranker / f'sentence-model.{suffix}').read_bytes()).hexdigest()
-        for suffix, field in (('safetensors', 'source_sha256'), ('xml', 'xml_sha256'), ('bin', 'bin_sha256'))}}))
+        for suffix, field in (('safetensors', 'source_sha256'), ('xml', 'xml_sha256'), ('bin', 'bin_sha256'))}
+    metadata.write_text(json.dumps({'format': 'yanliu-ranker-ir-v1', **hashes}))
     model_notices = {'LICENSE': 'selected model license\n', 'NOTICE': 'selected model attribution\n',
                      'README.md': 'selected model card\n', 'provenance.json': '{"fixture":true}\n'}
     for name, text in model_notices.items():
@@ -394,6 +384,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     (runtime / 'runtime-source.json').write_text(json.dumps({'format': 'yanliu-runtime-v1', 'source': source, 'files': {
         name: hashlib.sha256((runtime / name).read_bytes()).hexdigest() for name in names + ['libopenvino.so']}}))
     npu = dict(YANLIU_DEVICE='npu', YANLIU_MODEL_DIR=str(ranker), YANLIU_ACCELERATOR_RUNTIME_DIR=str(runtime))
+    assert_refused(install(**npu), str(metadata), 'yanliu-tree-ir-v2')
+    metadata.write_text(json.dumps({'format': 'yanliu-tree-ir-v2', **hashes}))
     for suffix in ('safetensors', 'xml', 'bin'):
         model_file = ranker / f'sentence-model.{suffix}'
         original = model_file.read_bytes()
