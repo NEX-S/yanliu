@@ -103,13 +103,9 @@ pub struct SentenceModel {
     blocks: Vec<Block>,
     final_weight: Vec<f32>,
     final_bias: Vec<f32>,
-    attribution: String,
-    license: String,
 }
 
 impl std::fmt::Debug for SentenceModel {
-    /// The shape and provenance, never the weights: they run to tens of millions of values and
-    /// nothing useful is learned from seeing them.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SentenceModel")
@@ -118,7 +114,6 @@ impl std::fmt::Debug for SentenceModel {
             .field("n_head", &self.config.n_head)
             .field("n_embd", &self.config.n_embd)
             .field("context", &self.config.context)
-            .field("attribution", &self.attribution)
             .finish()
     }
 }
@@ -157,12 +152,6 @@ impl SentenceModel {
             .map_err(|error| ModelError::Header(error.to_string()))?;
         let vocabulary: Vec<String> = serde_json::from_str(weights.metadata("vocab")?)
             .map_err(|error| ModelError::Header(error.to_string()))?;
-        let attribution = weights
-            .metadata("attribution")
-            .unwrap_or_default()
-            .to_owned();
-        let license = weights.metadata("license").unwrap_or_default().to_owned();
-
         // Every dimension below is multiplied out while checking the tensors, and all of them come
         // from the file. Bounding them here means the later arithmetic cannot overflow, which is
         // simpler to be sure of than checking each multiplication.
@@ -234,8 +223,6 @@ impl SentenceModel {
             blocks,
             final_weight: weights.take("ln_f.weight")?,
             final_bias: weights.take("ln_f.bias")?,
-            attribution,
-            license,
         };
         model.check_geometry()?;
         Ok(model)
@@ -279,19 +266,6 @@ impl SentenceModel {
             )?;
         }
         Ok(())
-    }
-
-    /// The corpus attribution carried in the weights file. Both corpora require it to travel with a
-    /// model trained on them, which is why it lives in the file rather than beside it.
-    pub fn attribution(&self) -> &str {
-        &self.attribution
-    }
-
-    /// The licence of the **weights**, as an SPDX identifier, which is not the licence of the code
-    /// that produced them. Empty when the file does not say — older files do not, and a caller that
-    /// needs to know should treat silence as unknown rather than as permission.
-    pub fn license(&self) -> &str {
-        &self.license
     }
 
     pub fn context_length(&self) -> usize {
@@ -617,21 +591,14 @@ impl Reranker {
         }
     }
 
-    /// Only a completed pass updates the cache. At capacity restart with its
-    /// parent-first states rather than retaining children without their parents.
+    /// Only a completed pass updates the cache. A pass holds just the states
+    /// computed in it; at capacity replace the cache rather than exceeding it.
     pub fn retain_prefixes(&mut self, pass: PrefixCache) {
-        let cache = &mut self.prefixes;
-        let added: usize = pass
-            .states
-            .iter()
-            .filter(|(key, _)| !cache.states.contains_key(*key))
-            .map(|(_, state)| state.bytes())
-            .sum();
-        if cache.bytes + added <= CACHE_BYTES {
-            cache.states.extend(pass.states);
-            cache.bytes += added;
+        if self.prefixes.bytes + pass.bytes <= CACHE_BYTES {
+            self.prefixes.states.extend(pass.states);
+            self.prefixes.bytes += pass.bytes;
         } else {
-            *cache = pass;
+            self.prefixes = pass;
         }
     }
 
@@ -671,9 +638,10 @@ impl Reranker {
         let states: Vec<_> = unique
             .into_iter()
             .map(|(text, hit)| {
-                let state = hit
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(fresh.next().unwrap()));
+                if let Some(hit) = hit {
+                    return Arc::clone(hit);
+                }
+                let state = Arc::new(fresh.next().unwrap());
                 next.remember(text, &state);
                 state
             })

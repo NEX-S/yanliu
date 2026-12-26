@@ -51,11 +51,13 @@ class LearningCliTests(unittest.TestCase):
         self.directory.mkdir()
         rows = [{'input': 'GPU', 'text': 'GPU', 'count': 1},
                 {'input': 'ni', 'text': '泥', 'count': 3}]
-        self.path.write_text(json.dumps(rows))
+        snapshot = {'version': 1, 'rows': rows, 'adapter': None, 'updates': 0}
+        self.path.write_text(json.dumps(snapshot))
         self.assertEqual(self.success('list'), rows)
-        for body in ['broken', '[{"input":"n1","text":"泥","count":1}]',
-                     '[{"input":"ni","text":"泥","count":0}]',
-                     json.dumps(rows + rows)]:
+        for body in ['broken', json.dumps(rows),
+                     json.dumps({**snapshot, 'rows': [{'input': 'n1', 'text': '泥', 'count': 1}]}),
+                     json.dumps({**snapshot, 'rows': [{'input': 'ni', 'text': '泥', 'count': 0}]}),
+                     json.dumps({**snapshot, 'rows': rows + rows})]:
             with self.subTest(body=body):
                 self.path.write_text(body)
                 result = self.run_cli('list')
@@ -67,7 +69,8 @@ class LearningCliTests(unittest.TestCase):
 
     def test_clear_refuses_active_owner_and_preserves_snapshot(self):
         self.directory.mkdir()
-        original = b'[{"input":"ni","text":"you","count":1}]'
+        original = json.dumps({'version': 1, 'rows': [{'input': 'ni', 'text': 'you', 'count': 1}],
+                               'adapter': None, 'updates': 0}).encode()
         self.path.write_bytes(original)
         lock_path = self.directory / 'learning.lock'
         with lock_path.open('a+b') as owner:

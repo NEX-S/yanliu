@@ -19,7 +19,7 @@
  
  mod weights;
  
-@@ -19,89 +8,52 @@
+@@ -19,88 +8,51 @@
  
  use weights::{Tensor, Weights};
  
@@ -45,6 +45,14 @@
 -            Tensor::Float(values) => dot(x, &values[span]),
 -            Tensor::Quantized { values, scales } => dot_i8(x, &values[span]) * scales[row],
 -        }
+-    }
+-
+-    /// One row as `f32`, for the token table, which is read as an embedding as well as multiplied
+-    /// as an output projection. A row is `n_embd` values, so materializing it costs nothing.
+-    fn row(&self, index: usize, width: usize) -> Vec<f32> {
+-        let span = index * width..(index + 1) * width;
+-        match &self.inner {
+-            Tensor::Float(values) => values[span].to_vec(),
 +fn log_softmax_terms(logits: &[f32]) -> (f32, f64) {
 +    let mut highest = f32::NEG_INFINITY;
 +    for logit in logits.iter() {
@@ -62,15 +70,9 @@
 +    let (highest, lnsum) = log_softmax_terms(logits);
 +    for logit in logits.iter_mut() {
 +        *logit = ((f64::from(*logit) - f64::from(highest)) - lnsum) as f32;
-     }
++    }
 +}
- 
--    /// One row as `f32`, for the token table, which is read as an embedding as well as multiplied
--    /// as an output projection. A row is `n_embd` values, so materializing it costs nothing.
--    fn row(&self, index: usize, width: usize) -> Vec<f32> {
--        let span = index * width..(index + 1) * width;
--        match &self.inner {
--            Tensor::Float(values) => values[span].to_vec(),
++
 +impl Tensor {
 +    fn write_gemm(&self, mut x: &[f32], width: usize, outputs: usize, mut out: &mut [f32]) {
 +        match self {
@@ -84,21 +86,11 @@
              Tensor::Quantized { values, scales } => {
 -                let scale = scales[index];
 -                values[span].iter().map(|&v| f32::from(v) * scale).collect()
-+                // Eight independent sums per tile. Share each weight conversion across inputs.
-+                while !x.is_empty() {
-+                    let rows = match x.len() / width {
-+                        1 => quantized::<1, 8>(x, values, scales, width, outputs, out),
-+                        2 | 3 => quantized::<2, 4>(x, values, scales, width, outputs, out),
-+                        _ => quantized::<4, 2>(x, values, scales, width, outputs, out),
-+                    };
-+                    x = &x[rows * width..];
-+                    out = &mut out[rows * outputs..];
-+                }
-             }
-         }
-     }
- }
- 
+-            }
+-        }
+-    }
+-}
+-
 -/// `CandidateSource` values meaning an exact full-key hit in a dictionary. The ordering is defined
 -/// by `quanpin/word_lattice.h` in the engine: `Database` is 0 and `UserDatabase` is 1.
 -pub const DICTIONARY_SOURCES: [u8; 2] = [0, 1];
@@ -143,11 +135,24 @@
 -/// answer the same key — two in almost every real case — so this is a ceiling on the worst case
 -/// rather than a limit that normally binds.
 -const COMPARED: usize = 9;
--
++                // Eight independent sums per tile. Share each weight conversion across inputs.
++                while !x.is_empty() {
++                    let rows = match x.len() / width {
++                        1 => quantized::<1, 8>(x, values, scales, width, outputs, out),
++                        2 | 3 => quantized::<2, 4>(x, values, scales, width, outputs, out),
++                        _ => quantized::<4, 2>(x, values, scales, width, outputs, out),
++                    };
++                    x = &x[rows * width..];
++                    out = &mut out[rows * outputs..];
++                }
++            }
++        }
++    }
++}
+ 
  const UNK: u32 = 1;
  const BOS: u32 = 2;
- 
-@@ -131,22 +83,22 @@
+@@ -131,33 +83,29 @@
  struct Block {
      ln1_weight: Vec<f32>,
      ln1_bias: Vec<f32>,
@@ -175,7 +180,26 @@
      position: Vec<f32>,
      blocks: Vec<Block>,
      final_weight: Vec<f32>,
-@@ -183,71 +135,19 @@
+     final_bias: Vec<f32>,
+-    attribution: String,
+-    license: String,
+ }
+ 
+ impl std::fmt::Debug for SentenceModel {
+-    /// The shape and provenance, never the weights: they run to tens of millions of values and
+-    /// nothing useful is learned from seeing them.
+     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         formatter
+             .debug_struct("SentenceModel")
+@@ -166,7 +114,6 @@
+             .field("n_head", &self.config.n_head)
+             .field("n_embd", &self.config.n_embd)
+             .field("context", &self.config.context)
+-            .field("attribution", &self.attribution)
+             .finish()
+     }
+ }
+@@ -183,71 +130,19 @@
  
  /// The per-layer keys and values for a prefix, so that scoring several candidates against the same
  /// committed text runs the prefix once instead of once per candidate.
@@ -201,15 +225,8 @@
 -    hidden: Vec<Vec<f32>>,
 -    /// Log-probability of the run's first `i + 1` tokens, summed left to right.
 -    cumulative: Vec<f32>,
-+pub struct Prefix {
-+    /// Each token owns [key, value] for all layers. Siblings only copy the handles.
-+    history: Vec<Arc<[f32]>>,
-+    /// Log probabilities from this prefix state, reused for every candidate opening.
-+    last_distribution: Vec<f32>,
-+    /// Sum in reading order, independent of which earlier branches were cached.
-+    score: f32,
- }
- 
+-}
+-
 -impl TailRun {
 -    /// The state after `taken` of this run's tokens, as a prefix a continuation can run against.
 -    ///
@@ -251,6 +268,15 @@
 -                .collect(),
 -        }
 -    }
++pub struct Prefix {
++    /// Each token owns [key, value] for all layers. Siblings only copy the handles.
++    history: Vec<Arc<[f32]>>,
++    /// Log probabilities from this prefix state, reused for every candidate opening.
++    last_distribution: Vec<f32>,
++    /// Sum in reading order, independent of which earlier branches were cached.
++    score: f32,
++}
++
 +// Context rows see earlier rows in the batch; candidate branches are independent.
 +enum Histories<'a> {
 +    Context(&'a mut [Arc<[f32]>]),
@@ -258,7 +284,20 @@
  }
  
  impl SentenceModel {
-@@ -283,6 +183,9 @@
+@@ -257,12 +152,6 @@
+             .map_err(|error| ModelError::Header(error.to_string()))?;
+         let vocabulary: Vec<String> = serde_json::from_str(weights.metadata("vocab")?)
+             .map_err(|error| ModelError::Header(error.to_string()))?;
+-        let attribution = weights
+-            .metadata("attribution")
+-            .unwrap_or_default()
+-            .to_owned();
+-        let license = weights.metadata("license").unwrap_or_default().to_owned();
+-
+         // Every dimension below is multiplied out while checking the tensors, and all of them come
+         // from the file. Bounding them here means the later arithmetic cannot overflow, which is
+         // simpler to be sure of than checking each multiplication.
+@@ -283,6 +172,9 @@
                  config.n_embd, config.n_head
              )));
          }
@@ -268,7 +307,7 @@
          if vocabulary.len() != config.vocab {
              return Err(ModelError::Geometry(format!(
                  "vocabulary holds {} tokens but the configuration says {}",
-@@ -310,23 +213,15 @@
+@@ -310,23 +202,15 @@
              blocks.push(Block {
                  ln1_weight: weights.take(&name("ln1.weight"))?,
                  ln1_bias: weights.take(&name("ln1.bias"))?,
@@ -296,7 +335,7 @@
                  out_bias: weights.take(&name("out.bias"))?,
              });
          }
-@@ -334,9 +229,7 @@
+@@ -334,15 +218,11 @@
          let model = Self {
              config,
              index,
@@ -307,10 +346,33 @@
              position: weights.take("pos.weight")?,
              blocks,
              final_weight: weights.take("ln_f.weight")?,
-@@ -405,19 +298,58 @@
-         self.config.context
+             final_bias: weights.take("ln_f.bias")?,
+-            attribution,
+-            license,
+         };
+         model.check_geometry()?;
+         Ok(model)
+@@ -388,21 +268,52 @@
+         Ok(())
      }
  
+-    /// The corpus attribution carried in the weights file. Both corpora require it to travel with a
+-    /// model trained on them, which is why it lives in the file rather than beside it.
+-    pub fn attribution(&self) -> &str {
+-        &self.attribution
+-    }
+-
+-    /// The licence of the **weights**, as an SPDX identifier, which is not the licence of the code
+-    /// that produced them. Empty when the file does not say — older files do not, and a caller that
+-    /// needs to know should treat silence as unknown rather than as permission.
+-    pub fn license(&self) -> &str {
+-        &self.license
+-    }
+-
+     pub fn context_length(&self) -> usize {
+         self.config.context
++    }
++
 +    pub fn contains_character(&self, character: char) -> bool {
 +        self.index.contains_key(&character)
 +    }
@@ -353,11 +415,10 @@
 +            prefix.last_distribution = distribution.to_vec();
 +        }
 +        advanced
-+    }
-+
+     }
+ 
      fn encode(&self, text: &str) -> Vec<u32> {
-         text.chars()
-             .map(|ch| self.index.get(&ch).copied().unwrap_or(UNK))
+@@ -411,13 +322,8 @@
              .collect()
      }
  
@@ -373,7 +434,7 @@
          if candidates.is_empty() {
              return Vec::new();
          }
-@@ -426,8 +358,27 @@
+@@ -426,8 +332,27 @@
              .map(|text| text.chars().count())
              .max()
              .unwrap_or(0);
@@ -403,7 +464,7 @@
      }
  
      /// The committed text as tokens, opened with `BOS` and trimmed to leave room for the longest
-@@ -446,112 +397,47 @@
+@@ -446,45 +371,47 @@
          tokens
      }
  
@@ -423,16 +484,6 @@
 -    }
 -
 -    fn embed(&self, tokens: &[u32], offset: usize) -> Vec<f32> {
--        let n_embd = self.config.n_embd;
--        let mut x = vec![0.0; tokens.len() * n_embd];
--        for (step, &token) in tokens.iter().enumerate() {
--            let token = (token as usize).min(self.config.vocab - 1);
--            let position = (offset + step).min(self.config.context - 1);
--            let row = &mut x[step * n_embd..(step + 1) * n_embd];
--            let token_row = self.token.row(token, n_embd);
--            let position_row = &self.position[position * n_embd..(position + 1) * n_embd];
--            for ((out, &t), &p) in row.iter_mut().zip(&token_row).zip(position_row) {
--                *out = t + p;
 +    fn embed(&self, token: u32, position: usize, x: &mut Vec<f32>) {
 +        let n = self.config.n_embd;
 +        let index = token as usize;
@@ -450,61 +501,94 @@
 +                        .zip(positions)
 +                        .map(|(&v, p)| f32::from(v) * scale + p),
 +                );
-             }
-         }
++            }
++        }
++    }
++
++    fn run_prefix(&self, tokens: &[u32]) -> Prefix {
++        let n = self.config.n_embd;
++        let mut x = Vec::with_capacity(tokens.len() * n);
++        for (position, &token) in tokens.iter().enumerate() {
++            self.embed(token, position, &mut x);
++        }
++        let mut history: Vec<_> = tokens.iter().map(|_| self.empty_token()).collect();
++        self.transform(&mut x, Histories::Context(&mut history));
++        Prefix {
++            history,
++            last_distribution: self.distributions(&x[x.len() - n..]),
++            score: 0.0,
++        }
++    }
++
++    fn transform(&self, x: &mut [f32], mut histories: Histories<'_>) {
+         let n_embd = self.config.n_embd;
+-        let mut x = vec![0.0; tokens.len() * n_embd];
+-        for (step, &token) in tokens.iter().enumerate() {
+-            let token = (token as usize).min(self.config.vocab - 1);
+-            let position = (offset + step).min(self.config.context - 1);
+-            let row = &mut x[step * n_embd..(step + 1) * n_embd];
+-            let token_row = self.token.row(token, n_embd);
+-            let position_row = &self.position[position * n_embd..(position + 1) * n_embd];
+-            for ((out, &t), &p) in row.iter_mut().zip(&token_row).zip(position_row) {
+-                *out = t + p;
+-            }
+-        }
 -        x
-     }
- 
+-    }
+-
 -    /// Runs the prefix and keeps every layer's keys and values.
-     fn run_prefix(&self, tokens: &[u32]) -> Prefix {
+-    fn run_prefix(&self, tokens: &[u32]) -> Prefix {
 -        let n_embd = self.config.n_embd;
 -        let mut x = self.embed(tokens, 0);
 -        let mut keys = Vec::with_capacity(self.blocks.len());
 -        let mut values = Vec::with_capacity(self.blocks.len());
 -        for block in &self.blocks {
 -            let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
--            let qkv = linear(
--                &normed,
--                &block.qkv_weight,
--                &block.qkv_bias,
--                n_embd,
--                3 * n_embd,
--            );
++        let mut scores = Vec::new();
++        for (layer, block) in self.blocks.iter().enumerate() {
++            let normed = layer_norm(x, &block.ln1_weight, &block.ln1_bias, n_embd);
+             let qkv = linear(
+                 &normed,
+                 &block.qkv_weight,
+@@ -492,8 +419,18 @@
+                 n_embd,
+                 3 * n_embd,
+             );
 -            let (q, k, v) = split_qkv(&qkv, tokens.len(), n_embd);
 -            let attended = self.attention(&q, &k, &v, tokens.len(), 0);
--            let projected = linear(
--                &attended,
--                &block.proj_weight,
--                &block.proj_bias,
--                n_embd,
--                n_embd,
--            );
--            for (slot, value) in x.iter_mut().zip(projected) {
--                *slot += value;
--            }
++            let mut attended = vec![0.0; x.len()];
++            for (step, (row, out)) in qkv
++                .chunks_exact(3 * n_embd)
++                .zip(attended.chunks_exact_mut(n_embd))
++                .enumerate()
++            {
++                let history = match &mut histories {
++                    Histories::Context(tokens) => &mut tokens[..=step],
++                    Histories::Branches(branches) => &mut branches[step].history[..],
++                };
++                self.attention(row, layer, history, &mut scores, out);
++            }
+             let projected = linear(
+                 &attended,
+                 &block.proj_weight,
+@@ -504,103 +441,7 @@
+             for (slot, value) in x.iter_mut().zip(projected) {
+                 *slot += value;
+             }
 -            self.feed_forward(&mut x, block);
 -            keys.push(k);
 -            values.push(v);
-+        let n = self.config.n_embd;
-+        let mut x = Vec::with_capacity(tokens.len() * n);
-+        for (position, &token) in tokens.iter().enumerate() {
-+            self.embed(token, position, &mut x);
-         }
+-        }
 -        let last = (tokens.len() - 1) * n_embd;
 -        let last_hidden = layer_norm(&x[last..], &self.final_weight, &self.final_bias, n_embd);
-+        let mut history: Vec<_> = tokens.iter().map(|_| self.empty_token()).collect();
-+        self.transform(&mut x, Histories::Context(&mut history));
-         Prefix {
+-        Prefix {
 -            length: tokens.len(),
 -            keys,
 -            values,
 -            last_hidden,
-+            history,
-+            last_distribution: self.distributions(&x[x.len() - n..]),
-+            score: 0.0,
-         }
-     }
- 
+-        }
+-    }
+-
 -    /// Runs a candidate against a cached prefix and returns its total log-probability.
 -    fn score_tail(&self, prefix: &Prefix, tail: &[u32]) -> f32 {
 -        let run = self.run_tail(prefix, tail);
@@ -533,47 +617,35 @@
 -    /// `a + (b + c)` are not the same f32, so a resumed score can differ from a single-pass score
 -    /// in the last place. The eval covers both paths rather than a unit test asserting equality.
 -    fn run_tail(&self, prefix: &Prefix, tail: &[u32]) -> TailRun {
-+    fn transform(&self, x: &mut [f32], mut histories: Histories<'_>) {
-         let n_embd = self.config.n_embd;
+-        let n_embd = self.config.n_embd;
 -        let mut x = self.embed(tail, prefix.length);
 -        let mut keys_out = Vec::with_capacity(self.blocks.len());
 -        let mut values_out = Vec::with_capacity(self.blocks.len());
-+        let mut scores = Vec::new();
-         for (layer, block) in self.blocks.iter().enumerate() {
+-        for (layer, block) in self.blocks.iter().enumerate() {
 -            let normed = layer_norm(&x, &block.ln1_weight, &block.ln1_bias, n_embd);
-+            let normed = layer_norm(x, &block.ln1_weight, &block.ln1_bias, n_embd);
-             let qkv = linear(
-                 &normed,
-                 &block.qkv_weight,
-@@ -559,12 +445,18 @@
-                 n_embd,
-                 3 * n_embd,
-             );
+-            let qkv = linear(
+-                &normed,
+-                &block.qkv_weight,
+-                &block.qkv_bias,
+-                n_embd,
+-                3 * n_embd,
+-            );
 -            let (q, k, v) = split_qkv(&qkv, tail.len(), n_embd);
 -            let mut keys = prefix.keys[layer].clone();
 -            let mut values = prefix.values[layer].clone();
 -            keys.extend_from_slice(&k);
 -            values.extend_from_slice(&v);
 -            let attended = self.attention(&q, &keys, &values, tail.len(), prefix.length);
-+            let mut attended = vec![0.0; x.len()];
-+            for (step, (row, out)) in qkv
-+                .chunks_exact(3 * n_embd)
-+                .zip(attended.chunks_exact_mut(n_embd))
-+                .enumerate()
-+            {
-+                let history = match &mut histories {
-+                    Histories::Context(tokens) => &mut tokens[..=step],
-+                    Histories::Branches(branches) => &mut branches[step].history[..],
-+                };
-+                self.attention(row, layer, history, &mut scores, out);
-+            }
-             let projected = linear(
-                 &attended,
-                 &block.proj_weight,
-@@ -575,32 +467,7 @@
-             for (slot, value) in x.iter_mut().zip(projected) {
-                 *slot += value;
-             }
+-            let projected = linear(
+-                &attended,
+-                &block.proj_weight,
+-                &block.proj_bias,
+-                n_embd,
+-                n_embd,
+-            );
+-            for (slot, value) in x.iter_mut().zip(projected) {
+-                *slot += value;
+-            }
 -            self.feed_forward(&mut x, block);
 -            keys_out.push(keys);
 -            values_out.push(values);
@@ -604,7 +676,7 @@
          }
      }
  
-@@ -629,110 +496,88 @@
+@@ -629,110 +470,88 @@
          }
      }
  
@@ -691,19 +763,6 @@
 -                    let key = &k[step * n_embd + base..step * n_embd + base + width];
 -                    *score = dot(query, key) * scale;
 -                    highest = highest.max(*score);
--                }
--                let mut sum = 0.0;
--                for score in &mut scores[..visible] {
--                    *score = (*score - highest).exp();
--                    sum += *score;
--                }
--                let target = &mut out[row * n_embd + base..row * n_embd + base + width];
--                for (step, &score) in scores[..visible].iter().enumerate() {
--                    let weight = score / sum;
--                    let value = &v[step * n_embd + base..step * n_embd + base + width];
--                    for (slot, &item) in target.iter_mut().zip(value) {
--                        *slot += weight * item;
--                    }
 +        let at = 2 * layer * n;
 +        let last = Arc::get_mut(history.last_mut().unwrap()).unwrap();
 +        last[at..at + 2 * n].copy_from_slice(&qkv[n..]);
@@ -728,9 +787,32 @@
 +                for (slot, &item) in target.iter_mut().zip(value) {
 +                    *slot += weight * item;
                  }
-             }
-         }
+-                let mut sum = 0.0;
+-                for score in &mut scores[..visible] {
+-                    *score = (*score - highest).exp();
+-                    sum += *score;
+-                }
+-                let target = &mut out[row * n_embd + base..row * n_embd + base + width];
+-                for (step, &score) in scores[..visible].iter().enumerate() {
+-                    let weight = score / sum;
+-                    let value = &v[step * n_embd + base..step * n_embd + base + width];
+-                    for (slot, &item) in target.iter_mut().zip(value) {
+-                        *slot += weight * item;
+-                    }
+-                }
+-            }
+-        }
 -        out
+-    }
+-}
+-
+-/// A model plus the prefix it last ran, so that typing does not re-run the committed text.
+-///
+-/// The prefix is the expensive half of a short decision — nineteen characters of context cost about
+-/// as much as the candidates themselves — and it only changes when something is committed, not on
+-/// every keystroke. Holding it across keystrokes is what puts the decision inside a frame.
++            }
++        }
 +    }
 +}
 +// Parents are visited first. Each retained state contributes just its own new KV row.
@@ -756,14 +838,9 @@
 +            self.states.insert(text.into(), Arc::clone(state));
 +            self.bytes += state.bytes();
 +        }
-     }
- }
- 
--/// A model plus the prefix it last ran, so that typing does not re-run the committed text.
--///
--/// The prefix is the expensive half of a short decision — nineteen characters of context cost about
--/// as much as the candidates themselves — and it only changes when something is committed, not on
--/// every keystroke. Holding it across keystrokes is what puts the decision inside a frame.
++    }
++}
++
  pub struct Reranker {
 -    /// Shared, because the weights are read-only and a host opens a session per focus change.
 -    /// Only the cached prefix belongs to one session.
@@ -783,16 +860,19 @@
  }
  
  impl Reranker {
-@@ -740,251 +585,256 @@
+@@ -740,251 +559,250 @@
          Self {
              model,
              cached: None,
 -            resume: Vec::new(),
-+            prefixes: PrefixCache::default(),
-         }
-     }
- 
+-        }
+-    }
+-
 -    pub fn model(&self) -> &SentenceModel {
++            prefixes: PrefixCache::default(),
++        }
++    }
++
 +    pub fn model(&self) -> &Arc<SentenceModel> {
          &self.model
      }
@@ -852,19 +932,10 @@
 -            if *score > scores[best] {
 -                best = index;
 -            }
-+        reserve: usize,
-+    ) -> Result<(&Self, &Prefix), ModelError> {
-+        if reserve >= self.model.config.context {
-+            return Err(ModelError::Geometry(format!(
-+                "{reserve} output characters leave no BOS position in a {}-position model",
-+                self.model.config.context
-+            )));
-         }
+-        }
 -        (best != 0).then(|| considered[best])
-+        self.cache_prefix(context, reserve);
-+        Ok((self, &self.cached.as_ref().unwrap().1))
-     }
- 
+-    }
+-
 -    /// Mean log-probability per character for each candidate, in the order given.
 -    ///
 -    /// Exposed because the model's opinion is only one term in the decision: combining it with the
@@ -872,6 +943,21 @@
 -    /// answering that question needs the numbers rather than the verdict.
 -    pub fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
 -        self.score(context, candidates)
+-    }
+-
+-    fn score(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
++        reserve: usize,
++    ) -> Result<(&Self, &Prefix), ModelError> {
++        if reserve >= self.model.config.context {
++            return Err(ModelError::Geometry(format!(
++                "{reserve} output characters leave no BOS position in a {}-position model",
++                self.model.config.context
++            )));
++        }
++        self.cache_prefix(context, reserve);
++        Ok((self, &self.cached.as_ref().unwrap().1))
++    }
++
 +    fn cache_prefix(&mut self, context: &str, longest: usize) {
 +        let tokens = self.model.prefix_tokens(context, longest);
 +        if !self.cached.as_ref().is_some_and(|(old, _)| *old == tokens) {
@@ -881,21 +967,14 @@
 +        }
 +    }
 +
-+    /// Only a completed pass updates the cache. At capacity restart with its
-+    /// parent-first states rather than retaining children without their parents.
++    /// Only a completed pass updates the cache. A pass holds just the states
++    /// computed in it; at capacity replace the cache rather than exceeding it.
 +    pub fn retain_prefixes(&mut self, pass: PrefixCache) {
-+        let cache = &mut self.prefixes;
-+        let added: usize = pass
-+            .states
-+            .iter()
-+            .filter(|(key, _)| !cache.states.contains_key(*key))
-+            .map(|(_, state)| state.bytes())
-+            .sum();
-+        if cache.bytes + added <= CACHE_BYTES {
-+            cache.states.extend(pass.states);
-+            cache.bytes += added;
++        if self.prefixes.bytes + pass.bytes <= CACHE_BYTES {
++            self.prefixes.states.extend(pass.states);
++            self.prefixes.bytes += pass.bytes;
 +        } else {
-+            *cache = pass;
++            self.prefixes = pass;
 +        }
 +    }
 +
@@ -935,9 +1014,10 @@
 +        let states: Vec<_> = unique
 +            .into_iter()
 +            .map(|(text, hit)| {
-+                let state = hit
-+                    .cloned()
-+                    .unwrap_or_else(|| Arc::new(fresh.next().unwrap()));
++                if let Some(hit) = hit {
++                    return Arc::clone(hit);
++                }
++                let state = Arc::new(fresh.next().unwrap());
 +                next.remember(text, &state);
 +                state
 +            })
@@ -948,9 +1028,8 @@
 +                .map(|i| Arc::clone(&states[i]))
 +                .collect(),
 +        )
-     }
- 
--    fn score(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
++    }
++
 +    /// Mean log probability. The last character only needs its parent's
 +    /// distribution, never its own forward pass.
 +    pub fn log_probabilities(
@@ -987,6 +1066,20 @@
 -            if tail.is_empty() {
 -                scores.push(f32::NEG_INFINITY);
 -                continue;
+-            }
+-            let limit = self
+-                .model
+-                .config
+-                .context
+-                .saturating_sub(prefix.length)
+-                .max(1);
+-            let tail = &tail[..tail.len().min(limit)];
+-
+-            // How far this candidate agrees with the furthest-agreeing run from last time. One
+-            // short of `tail.len()` at most: a resume has to leave a token to run, both because
+-            // the run needs one and because a candidate with nothing left to score has no term.
+-            let shared = self
+-                .resume
 +        self.cache_prefix(context, longest);
 +        let root = &self.cached.as_ref().unwrap().1;
 +        let limit = self.model.config.context - root.history.len();
@@ -1013,20 +1106,7 @@
 +            });
 +            if active.is_empty() {
 +                break;
-             }
--            let limit = self
--                .model
--                .config
--                .context
--                .saturating_sub(prefix.length)
--                .max(1);
--            let tail = &tail[..tail.len().min(limit)];
--
--            // How far this candidate agrees with the furthest-agreeing run from last time. One
--            // short of `tail.len()` at most: a resume has to leave a token to run, both because
--            // the run needs one and because a candidate with nothing left to score has no term.
--            let shared = self
--                .resume
++            }
 +            let branches: Vec<_> = active
                  .iter()
 -                .map(|(tokens, _)| {
@@ -1060,20 +1140,9 @@
 -        }
 -        self.resume = next;
 -        scores
-+                .collect();
-+            let states = self.advance(&branches, &mut next, &mut still_current)?;
-+            for ((_, _, state), prefix) in active.iter_mut().zip(states) {
-+                *state = Some(prefix);
-+            }
-+        }
-+        if !still_current() {
-+            return None;
-+        }
-+        self.retain_prefixes(next);
-+        Some(scores)
-     }
- }
- 
+-    }
+-}
+-
 -/// Which candidates may be compared, or `None` when the decision should be declined.
 -///
 -/// Separate from scoring and free of the model, because this is the part that decides what the
@@ -1112,8 +1181,7 @@
 -        None => false,
 -    }
 -}
-+const LANES: usize = 8;
- 
+-
 -/// Independent accumulators rather than one running sum.
 -///
 -/// A single accumulator makes every multiply-add wait for the previous one, so the loop runs at the
@@ -1123,6 +1191,22 @@
 -/// order was never guaranteed to match the trainer's anyway.
 -fn dot(a: &[f32], b: &[f32]) -> f32 {
 -    const LANES: usize = 8;
++                .collect();
++            let states = self.advance(&branches, &mut next, &mut still_current)?;
++            for ((_, _, state), prefix) in active.iter_mut().zip(states) {
++                *state = Some(prefix);
++            }
++        }
++        if !still_current() {
++            return None;
++        }
++        self.retain_prefixes(next);
++        Some(scores)
++    }
++}
++
++const LANES: usize = 8;
++
 +fn dot<T: Copy + Into<f32>>(a: &[f32], b: &[T]) -> f32 {
      let mut partial = [0.0f32; LANES];
      let left = a.chunks_exact(LANES);
@@ -1174,6 +1258,13 @@
 -    for (x, y) in left.zip(right) {
 -        for lane in 0..LANES {
 -            partial[lane] += x[lane] * f32::from(y[lane]);
+-        }
+-    }
+-    let mut total = partial.iter().sum::<f32>();
+-    for (x, y) in tail_left.iter().zip(tail_right) {
+-        total += x * f32::from(*y);
+-    }
+-    total
 +// Keep the same eight-lane reduction for every batch size, including partial tiles.
 +fn quantized<const M: usize, const N: usize>(
 +    x: &[f32],
@@ -1217,24 +1308,20 @@
 +            for j in 0..N {
 +                out[i * outputs + row + j] = totals[i][j] * scales[row + j];
 +            }
-         }
++        }
 +        row += N;
-     }
--    let mut total = partial.iter().sum::<f32>();
--    for (x, y) in tail_left.iter().zip(tail_right) {
--        total += x * f32::from(*y);
++    }
 +    for j in row..outputs {
 +        let weights = &values[j * width..(j + 1) * width];
 +        for i in 0..M {
 +            out[i * outputs + j] = dot(inputs[i], weights) * scales[j];
 +        }
-     }
--    total
++    }
 +    M
  }
  
  fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], width: usize) -> Vec<f32> {
-@@ -1004,19 +854,6 @@
+@@ -1004,19 +822,6 @@
      out
  }
  
@@ -1254,19 +1341,26 @@
  /// The exact GELU, matching `torch.nn.functional.gelu` with its default settings. The tanh
  /// approximation is a different function and the model was not trained with it.
  fn gelu(x: f32) -> f32 {
-@@ -1036,76 +873,360 @@
+@@ -1036,76 +841,360 @@
  
  #[cfg(test)]
  mod tests {
 -    use super::{comparable, erf, gelu, should_rerank, CandidateFacts};
-+    use super::{erf, gelu};
- 
+-
 -    /// `answers_key` per candidate, with no candidate an exact dictionary hit.
 -    fn answering(flags: &[bool]) -> impl Fn(usize) -> CandidateFacts + '_ {
 -        move |index| CandidateFacts {
 -            answers_key: flags[index],
 -            trusted_dictionary_hit: false,
-+    #[test]
+-        }
+-    }
++    use super::{erf, gelu};
+ 
+     #[test]
+-    fn only_candidates_answering_the_key_are_compared() {
+-        // A prefix and a completion sit among the full answers and stay out of the comparison.
+-        let flags = [true, false, true, false, true];
+-        assert_eq!(comparable(5, &answering(&flags)), Some(vec![0, 2, 4]));
 +    fn stable_normalizer_matches_independent_f64_mass_and_shifts() {
 +        fn ulp32(value: f64) -> f64 {
 +            let exponent = ((value as f32).to_bits() >> 23) & 255;
@@ -1327,14 +1421,9 @@
 +                    assert!((mass - 1.0).abs() <= 5e-6);
 +                }
 +            }
-         }
-     }
- 
--    #[test]
--    fn only_candidates_answering_the_key_are_compared() {
--        // A prefix and a completion sit among the full answers and stay out of the comparison.
--        let flags = [true, false, true, false, true];
--        assert_eq!(comparable(5, &answering(&flags)), Some(vec![0, 2, 4]));
++        }
++    }
++
 +    fn reranker() -> super::Reranker {
 +        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
 +            .join("../../data/models/sentence-model.safetensors");

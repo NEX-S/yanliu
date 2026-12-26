@@ -220,7 +220,7 @@ The installed service reads `~/.config/yanliu/config.json` at startup. Keep the 
 
 **Context.** Yanliu uses text the application supplies from before the cursor, along with text you just entered. It can still rank by context with learning off. When the application marks a field as a password, PIN, or sensitive input, Yanliu passes keys through without collecting context or learning.
 
-**Saved preferences.** By default, `~/.local/state/yanliu/learning.json` holds up to 4,096 entries: the Pinyin you used, the text you chose, and a count. It excludes raw text committed with Enter and untyped completions. Contextual learning adds personal model parameters to the file. Yanliu saves no plain-text context or candidate logs, but the parameters can still carry private information.
+**Saved preferences.** By default, `~/.local/state/yanliu/learning.json` holds up to 4,096 entries: the Pinyin you used, the text you chose, and a count. It excludes raw text committed with Enter and untyped completions. Contextual learning adds personal model parameters to the file. Yanliu saves no plain-text context or candidate logs, but the parameters can still carry private information. Only the current JSON object format is accepted; older formats or damaged files are rejected without automatic migration or overwrite.
 
 Absolute `XDG_CONFIG_HOME` and `XDG_STATE_HOME` paths override the default configuration and state roots. [Configuration reference](docs/USER-GUIDE.md#配置) · [Inspect or clear preferences](docs/USER-GUIDE.md#学习) (Chinese)
 
