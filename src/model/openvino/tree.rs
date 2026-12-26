@@ -174,7 +174,8 @@ fn pack(
         mask[i * WIDTH..=i * WIDTH + i].fill(0.);
     }
     let mut used = context.len();
-    let mut path = vec![used - 1];
+    let mut path = [0; WIDTH];
+    path[0] = used - 1;
     let mut previous = "";
     let mut count = 0;
     for (&text, row) in texts.iter().zip(rows) {
@@ -187,17 +188,18 @@ fn pack(
         if used + needed > WIDTH {
             break;
         }
-        path.truncate(shared + 1);
+        let mut depth = shared + 1;
         for ch in text.chars().skip(shared) {
-            let parent = *path.last().unwrap();
+            let parent = path[depth - 1];
             positions[used] = positions[parent] + 1;
             tokens[used] = index[&ch];
             mask.copy_within(parent * WIDTH..(parent + 1) * WIDTH, used * WIDTH);
             mask[used * WIDTH + used] = 0.;
-            path.push(used);
+            path[depth] = used;
+            depth += 1;
             used += 1;
         }
-        *row = *path.last().unwrap() as i32;
+        *row = path[depth - 1] as i32;
         count += 1;
         previous = text;
     }

@@ -183,6 +183,9 @@ impl RankJob {
     }
 
     async fn publish(self, connection: &Connection, promotion: &Promotion) -> zbus::Result<()> {
+        if !self.current() {
+            return Ok(());
+        }
         // Only Destroy removes an engine, and it made this job stale first.
         let interface = match connection
             .object_server()
@@ -248,6 +251,9 @@ impl RankQueue {
                 self.ready.notified().await;
                 continue;
             };
+            if !job.current() {
+                continue;
+            }
             // Await each CPU task before taking the next: no backlog in the blocking pool.
             let decoder = decoder.clone();
             let (returned, job, result) = tokio::task::spawn_blocking(move || {

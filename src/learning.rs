@@ -1,5 +1,8 @@
 //! Explicit-choice counts, optional contextual parameters and their single persistence owner.
-use crate::{Candidate, CandidateSource, decoder::MAX_INPUT_BYTES};
+use crate::{
+    Candidate, CandidateSource,
+    decoder::{MAX_INPUT_BYTES, is_input_byte},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -506,10 +509,7 @@ impl Snapshot {
             for row in &snapshot.rows {
                 if row.input.is_empty()
                     || row.input.len() > MAX_INPUT_BYTES
-                    || !row
-                        .input
-                        .bytes()
-                        .all(|b| b.is_ascii_alphabetic() || b == b'\'')
+                    || !row.input.bytes().all(is_input_byte)
                     || row.text.is_empty()
                     || row.count == 0
                 {

@@ -70,6 +70,9 @@ impl Entry<'_> {
     fn initials(&self) -> impl Iterator<Item = u8> {
         self.syllables().map(|syllable| syllable.as_bytes()[0])
     }
+    pub(crate) fn prior(&self) -> f32 {
+        (self.weight + 1.0).ln() / 14.0
+    }
 }
 #[derive(Debug)]
 struct Record {
@@ -489,35 +492,38 @@ fn read_file(
     table: Table,
     dictionary: &mut Dictionary,
 ) -> Result<(), DictionaryError> {
-    let mut read_path = || {
-        if table == Table::User {
-            // Checked before opening, so a FIFO cannot block startup.
-            if !std::fs::metadata(path)?.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "user dictionary must be a regular file",
-                )
-                .into());
-            }
-            let mut bytes = Vec::new();
-            File::open(path)?
-                .take(USER_MAX_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > USER_MAX_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "user dictionary exceeds 8 MiB",
-                )
-                .into());
-            }
-            return read(bytes.as_slice(), table, dictionary);
-        }
-        read(BufReader::new(File::open(path)?), table, dictionary)
+    let result = if table == Table::User {
+        read_user(path, dictionary)
+    } else {
+        File::open(path)
+            .map_err(DictionaryError::from)
+            .and_then(|file| read(BufReader::new(file), table, dictionary))
     };
-    read_path().map_err(|cause| DictionaryError::AtPath {
+    result.map_err(|cause| DictionaryError::AtPath {
         path: path.to_owned(),
         cause: Box::new(cause),
     })
+}
+
+fn read_user(path: &Path, dictionary: &mut Dictionary) -> Result<(), DictionaryError> {
+    // Checked before opening, so a FIFO cannot block startup.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "user dictionary must be a regular file",
+        )
+        .into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(USER_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > USER_MAX_BYTES {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "user dictionary exceeds 8 MiB").into(),
+        );
+    }
+    read(bytes.as_slice(), Table::User, dictionary)
 }
 
 /// Rows of a Rime table after its `...` header terminator. Pure English words never

@@ -45,13 +45,66 @@ enum Backend {
     Accelerator(openvino::Ranker),
 }
 
+impl Backend {
+    fn recall(
+        &mut self,
+        decoder: &Decoder,
+        input: &str,
+        context: &str,
+        still_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<Candidate>>> {
+        match self {
+            Self::Cpu(reranker) => {
+                Ok(decoder.neural_candidates(input, context, reranker, still_current)?)
+            }
+            #[cfg(feature = "accelerator")]
+            Self::Accelerator(ranker) => ranker.recall(decoder, input, context, still_current),
+        }
+    }
+
+    fn context_length(&self) -> usize {
+        match self {
+            Self::Cpu(reranker) => reranker.model().context_length(),
+            #[cfg(feature = "accelerator")]
+            Self::Accelerator(_) => openvino::CONTEXT,
+        }
+    }
+
+    fn contains_character(&self, character: char) -> bool {
+        match self {
+            Self::Cpu(reranker) => reranker.model().contains_character(character),
+            #[cfg(feature = "accelerator")]
+            Self::Accelerator(ranker) => ranker.contains_character(character),
+        }
+    }
+
+    fn log_probabilities(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+        still_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<f32>>> {
+        match self {
+            Self::Cpu(reranker) => {
+                Ok(reranker.log_probabilities(context, candidates, still_current))
+            }
+            #[cfg(feature = "accelerator")]
+            Self::Accelerator(ranker) => {
+                ranker.log_probabilities(context, candidates, still_current)
+            }
+        }
+    }
+}
+
 impl Model {
     /// `device` is `cpu`, or `gpu`/`npu` with the OpenVINO runtime directory of an accelerator build.
     pub fn load(path: &Path, device: &str, runtime_dir: Option<&Path>) -> Result<Self> {
         let backend = match (device, runtime_dir) {
             ("cpu", None) => {
-                let load = || -> Result<_> { Ok(SentenceModel::load(&std::fs::read(path)?)?) };
-                let model = load().map_err(|error| format!("{}: {error}", path.display()))?;
+                let context =
+                    |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+                let bytes = std::fs::read(path).map_err(|error| context(&error))?;
+                let model = SentenceModel::load(&bytes).map_err(|error| context(&error))?;
                 Backend::Cpu(Reranker::new(Arc::new(model)))
             }
             ("cpu", Some(_)) | (_, None) => {
@@ -93,21 +146,12 @@ impl Model {
         if !still_current() {
             return Ok(None);
         }
-        let additional = match &mut self.backend {
-            Backend::Cpu(reranker) => decoder.neural_candidates(
-                &session.input,
-                &session.context,
-                reranker,
-                &mut still_current,
-            )?,
-            #[cfg(feature = "accelerator")]
-            Backend::Accelerator(ranker) => ranker.recall(
-                decoder,
-                &session.input,
-                &session.context,
-                &mut still_current,
-            )?,
-        };
+        let additional = self.backend.recall(
+            decoder,
+            &session.input,
+            &session.context,
+            &mut still_current,
+        )?;
         let Some(additional) = additional else {
             return Ok(None);
         };
@@ -230,47 +274,34 @@ impl Model {
         composed_leader: bool,
         still_current: impl FnMut() -> bool,
     ) -> Result<Option<(Vec<f32>, bool)>> {
-        let window = match &self.backend {
-            Backend::Cpu(reranker) => reranker.model().context_length(),
-            #[cfg(feature = "accelerator")]
-            Backend::Accelerator(_) => openvino::CONTEXT,
-        };
+        let window = self.backend.context_length();
         // A prior must cover the whole candidate, including long dictionary macros, and the
         // character vocabulary maps letters in entries such as B站 to UNK. Either way the
         // group prior stays neutral rather than favouring a distorted likelihood.
+        let neutral = || Some((vec![0.0; texts.len()], false));
         if texts.iter().any(|text| {
             text.chars().count() >= window || text.bytes().any(|b| b.is_ascii_alphabetic())
         }) {
-            return Ok(Some((vec![0.0; texts.len()], false)));
+            return Ok(neutral());
         }
         let known: Vec<_> = texts
             .iter()
             .enumerate()
             .filter_map(|(index, text)| {
                 text.chars()
-                    .all(|character| match &self.backend {
-                        Backend::Cpu(reranker) => reranker.model().contains_character(character),
-                        #[cfg(feature = "accelerator")]
-                        Backend::Accelerator(ranker) => ranker.contains_character(character),
-                    })
+                    .all(|character| self.backend.contains_character(character))
                     .then_some(index)
             })
             .collect();
         // UNK describes every missing character together, not the specific candidate. Without
         // a representable leader there is no comparable language prior for a promotion.
         if known.first() != Some(&0) || known.len() < 2 {
-            return Ok(Some((vec![0.0; texts.len()], false)));
+            return Ok(neutral());
         }
         let known_texts: Vec<_> = known.iter().map(|&index| texts[index]).collect();
-        let known_scores = match &mut self.backend {
-            Backend::Cpu(reranker) => {
-                reranker.log_probabilities(context, &known_texts, still_current)
-            }
-            #[cfg(feature = "accelerator")]
-            Backend::Accelerator(ranker) => {
-                ranker.log_probabilities(context, &known_texts, still_current)?
-            }
-        };
+        let known_scores = self
+            .backend
+            .log_probabilities(context, &known_texts, still_current)?;
         let Some(known_scores) = known_scores else {
             return Ok(None);
         };

@@ -1,6 +1,6 @@
 use crate::{
     Candidate, CandidateSource, Decoder,
-    decoder::{DecodeCache, MAX_INPUT_BYTES},
+    decoder::{DecodeCache, MAX_INPUT_BYTES, is_input_byte},
     learning::Learning,
     model::Promotion,
 };
@@ -22,11 +22,11 @@ impl SessionSnapshot {
             let matching = |existing: &Candidate| {
                 existing.text == candidate.text && existing.consumed == candidate.consumed
             };
-            if self.candidates.iter().any(|existing| {
-                matching(existing)
-                    && existing.source != CandidateSource::Completion
-                    && !existing.source.is_correction()
-            }) {
+            if self
+                .candidates
+                .iter()
+                .any(|existing| matching(existing) && existing.is_complete_conversion(&self.input))
+            {
                 continue;
             }
             // A proven verbatim path supersedes an incomplete or corrected reading.
@@ -119,7 +119,7 @@ impl Session {
     }
     /// Insert at the cursor; invalid text leaves the session unchanged.
     pub fn insert(&mut self, text: &str) -> Result<(), String> {
-        if !text.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'') {
+        if !text.bytes().all(is_input_byte) {
             return Err("input accepts ASCII letters and apostrophes".into());
         }
         if self.input.len() + text.len() > MAX_INPUT_BYTES {
@@ -271,23 +271,9 @@ fn rank_candidates(
     learning: Option<&Learning>,
     mut candidates: Vec<Candidate>,
 ) -> Vec<Candidate> {
-    let class = |candidate: &Candidate| {
-        if candidate.consumed == input.len() {
-            if candidate.source != CandidateSource::Completion && !candidate.source.is_correction()
-            {
-                3
-            } else {
-                2
-            }
-        } else if candidate.consumed > 0 && input.as_bytes()[candidate.consumed - 1] == b'\'' {
-            1
-        } else {
-            0
-        }
-    };
     let compare = |a: &Candidate, b: &Candidate, ac: u32, bc: u32| {
-        class(b)
-            .cmp(&class(a))
+        b.rank_class(input)
+            .cmp(&a.rank_class(input))
             .then(b.consumed.cmp(&a.consumed))
             .then(bc.cmp(&ac))
             .then(b.score.total_cmp(&a.score))

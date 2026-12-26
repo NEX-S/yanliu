@@ -1,10 +1,7 @@
 mod neural;
 
 use crate::dictionary::{Dictionary, Entry, Rows};
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-};
+use std::{cmp::Reverse, collections::HashSet};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum CandidateSource {
@@ -57,11 +54,36 @@ impl Candidate {
     pub(crate) fn competes_with(&self, leader: &Self, input: &str) -> bool {
         self.converts(input) && self.source.is_correction() == leader.source.is_correction()
     }
+
+    /// Full conversion backed by an ordinary or learned path, never a completion or correction.
+    pub(crate) fn is_complete_conversion(&self, input: &str) -> bool {
+        self.converts(input) && !self.source.is_correction()
+    }
+
+    /// Menu group before learning counts: complete ordinary conversion, complete
+    /// completion/correction, partial after a closed syllable, other partial.
+    pub(crate) fn rank_class(&self, input: &str) -> u8 {
+        if self.is_complete_conversion(input) {
+            3
+        } else if self.consumed == input.len() {
+            2
+        } else if self.consumed > 0 && input.as_bytes()[self.consumed - 1] == b'\'' {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+pub(crate) fn is_input_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'\''
 }
 
 pub(crate) fn single_initial(input: &str) -> bool {
     input.len() == 1 && b"bpmfdtnlgkhjqxrzcsyw".contains(&input.as_bytes()[0].to_ascii_lowercase())
 }
+
+const INITIAL_DIGRAPHS: [&str; 3] = ["zh", "ch", "sh"];
 
 pub const MAX_INPUT_BYTES: usize = 128;
 const BEAM: usize = 12;
@@ -115,7 +137,7 @@ impl Decoder {
         // Corrections start after the first letter and exclude initial digraphs.
         if input.raw.len() <= MAX_CORRECTION_BYTES
             && input.key.len() > 1
-            && !matches!(input.key.as_str(), "zh" | "ch" | "sh")
+            && !INITIAL_DIGRAPHS.contains(&input.key.as_str())
         {
             let limit = candidates.len() + CORRECTION_LIMIT;
             self.append_swaps_and_neighbors(&input, &mut candidates, limit);
@@ -159,30 +181,7 @@ impl Decoder {
             for entry in self
                 .dictionary
                 .by_initials(input.key.as_bytes())
-                .filter(|entry| {
-                    let mut chars = entry.text.chars();
-                    // Unicode 17 CJK unified/compatibility ideographs and ideographic zero.
-                    entry.ends.len() == 1
-                        && matches!(
-                            chars.next(),
-                            Some(
-                                '〇'
-                                | '\u{3400}'..='\u{4dbf}'
-                                | '\u{4e00}'..='\u{9fff}'
-                                | '\u{f900}'..='\u{fa6d}'
-                                | '\u{fa70}'..='\u{fad9}'
-                                | '\u{20000}'..='\u{2a6df}'
-                                | '\u{2a700}'..='\u{2b81d}'
-                                | '\u{2b820}'..='\u{2cead}'
-                                | '\u{2ceb0}'..='\u{2ebe0}'
-                                | '\u{2ebf0}'..='\u{2ee5d}'
-                                | '\u{2f800}'..='\u{2fa1d}'
-                                | '\u{30000}'..='\u{3134a}'
-                                | '\u{31350}'..='\u{33479}',
-                            )
-                        )
-                        && chars.next().is_none()
-                })
+                .filter(|entry| is_single_han(entry))
                 .take(SPAN_ENTRIES)
             {
                 offer(&mut mixed, &cache.beams[0], &entry, false);
@@ -540,7 +539,7 @@ struct ScannedInput<'a> {
 fn scan_input(input: &str) -> Option<ScannedInput<'_>> {
     let valid = !input.is_empty()
         && input.len() <= MAX_INPUT_BYTES
-        && input.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+        && input.bytes().all(is_input_byte)
         && !input.starts_with('\'')
         && !input.contains("''");
     if !valid {
@@ -571,13 +570,19 @@ fn scan_input(input: &str) -> Option<ScannedInput<'_>> {
 fn reserve_readings<'a>(exact_full: Rows<'a>, input: &ScannedInput<'_>) -> Vec<Entry<'a>> {
     let eligible = exact_full.filter(|entry| allowed(entry, 0, input.key.len(), &input.boundaries));
     // Two representatives retain alternatives sharing one syllabification.
-    let mut readings = HashMap::new();
+    let mut readings: Vec<(&[u16], usize)> = Vec::new();
     let diverse = eligible
         .clone()
         .filter(|entry| {
-            let count = readings.entry(entry.ends).or_insert(0usize);
-            *count += 1;
-            *count <= READING_REPRESENTATIVES
+            let index = readings
+                .iter()
+                .position(|(ends, _)| *ends == entry.ends)
+                .unwrap_or_else(|| {
+                    readings.push((entry.ends, 0));
+                    readings.len() - 1
+                });
+            readings[index].1 += 1;
+            readings[index].1 <= READING_REPRESENTATIVES
         })
         .take(RESERVED_READINGS);
     eligible.take(RESERVED_READINGS).chain(diverse).collect()
@@ -656,6 +661,32 @@ fn assemble_picks(
     menu
 }
 
+// Unicode 17 CJK unified/compatibility ideographs and ideographic zero.
+fn is_single_han(entry: &Entry<'_>) -> bool {
+    if entry.ends.len() != 1 {
+        return false;
+    }
+    let mut chars = entry.text.chars();
+    matches!(
+        chars.next(),
+        Some(
+            '〇'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{fa6d}'
+            | '\u{fa70}'..='\u{fad9}'
+            | '\u{20000}'..='\u{2a6df}'
+            | '\u{2a700}'..='\u{2b81d}'
+            | '\u{2b820}'..='\u{2cead}'
+            | '\u{2ceb0}'..='\u{2ebe0}'
+            | '\u{2ebf0}'..='\u{2ee5d}'
+            | '\u{2f800}'..='\u{2fa1d}'
+            | '\u{30000}'..='\u{3134a}'
+            | '\u{31350}'..='\u{33479}',
+        )
+    ) && chars.next().is_none()
+}
+
 fn allowed(entry: &Entry<'_>, start: usize, end: usize, boundaries: &[usize]) -> bool {
     boundaries
         .iter()
@@ -681,7 +712,7 @@ fn abbreviation<'a>(
         let rest = &key[start..end];
         let (len, complete) = match dictionary.longest_syllable(rest) {
             Some(len) => (len, true),
-            None if ["zh", "ch", "sh"]
+            None if INITIAL_DIGRAPHS
                 .iter()
                 .any(|initial| rest.starts_with(initial)) =>
             {
@@ -709,11 +740,6 @@ fn abbreviation_matches(entry: &Entry<'_>, pieces: &[(&str, bool)]) -> bool {
                     syllable.starts_with(typed)
                 }
             })
-}
-impl Entry<'_> {
-    fn prior(&self) -> f32 {
-        (self.weight + 1.0).ln() / 14.0
-    }
 }
 fn extended_score(parent_score: f32, prior: f32, completion: bool) -> f32 {
     parent_score + prior - 2.0 - if completion { 0.8 } else { 0.0 }
